@@ -171,13 +171,11 @@ document.addEventListener('click', async (e) => {
   const action = btn.dataset.submodAction;
 
   if (action === 'stage') {
-    const r = await gs.stage([subPath]);
-    if (handleResult(r, 'Submodule pointer staged')) await refreshStatus();
+    await stageFiles([subPath], 'Submodule pointer staged');
     return;
   }
   if (action === 'unstage') {
-    const r = await gs.unstage([subPath]);
-    if (handleResult(r, 'Submodule pointer unstaged')) await refreshStatus();
+    await unstageFiles([subPath], 'Submodule pointer unstaged');
     return;
   }
   if (action === 'update') {

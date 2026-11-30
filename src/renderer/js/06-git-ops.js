@@ -1,19 +1,67 @@
 // GIT OPERATIONS — Wrappers
 // ============================================
-async function stageFiles(files) {
-  const r = await gs.stage(files);
-  if (handleResult(r)) {
-    clearMultiSelection();
-    await refreshStatus();
+// Every stage/unstage goes through here, so each shows in the progress bar from the press
+// until the list has been redrawn. The status refresh is inside the operation on purpose: on
+// a large repo it is half the wait, and a bar that ends before the file moves reads as a
+// press that did nothing.
+//
+// They run one at a time: two `git add`s at once fail on index.lock. A press identical to
+// the newest one still running is ignored — it is somebody making sure, and staging the same
+// deletion twice is an error ("pathspec did not match any files").
+let _indexOpTail = Promise.resolve();
+let _indexOpLast = null;
+
+async function runIndexOp({ label, command, key, run, done, clearSelection }) {
+  const repo = state.repo;
+  if (_indexOpLast && _indexOpLast.key === key && _indexOpLast.repo === repo) return;
+  const me = _indexOpLast = { key, repo };
+  const previous = _indexOpTail;
+  let release;
+  _indexOpTail = new Promise(resolve => { release = resolve; });
+  let status = null;
+  try {
+    const r = await withLoading(label, async (step) => {
+      step(label, command);
+      await previous;
+      // The main process holds one repository; a queued press must not land in another.
+      if (state.repo !== repo) {
+        return { ok: false, error: `${label} was cancelled: the repository was switched before it could start.` };
+      }
+      const result = await run();
+      if (result && result.ok) {
+        if (clearSelection) clearMultiSelection();
+        if (state.repo === repo) status = await refreshStatus();
+      }
+      return result;
+    });
+    // withLoading ends on "Ready", which would hide a failed refresh.
+    if (status && !status.ok) setStatus('Status failed: ' + status.error);
+    handleResult(r, done);
+  } finally {
+    if (_indexOpLast === me) _indexOpLast = null;
+    release();
   }
 }
 
-async function unstageFiles(files) {
-  const r = await gs.unstage(files);
-  if (handleResult(r)) {
-    clearMultiSelection();
-    await refreshStatus();
-  }
+function indexOpOnFiles(verb, git, files, run, done) {
+  const list = Array.isArray(files) ? files : [files];
+  const n = list.length;
+  return runIndexOp({
+    label: n === 1 ? `${verb} file` : `${verb} ${n} files`,
+    command: `${git} ${n === 1 ? list[0] : `(${n} files)`}`,
+    key: [git, ...list].join('\0'),
+    run: () => run(list),
+    done,
+    clearSelection: true
+  });
+}
+
+function stageFiles(files, done) {
+  return indexOpOnFiles('Staging', 'git add', files, list => gs.stage(list), done);
+}
+
+function unstageFiles(files, done) {
+  return indexOpOnFiles('Unstaging', 'git reset HEAD --', files, list => gs.unstage(list), done);
 }
 
 async function discardFiles(files) {
@@ -1346,15 +1394,13 @@ $('#commit-summary').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) commitChanges();
 });
 
-$('#stage-all-btn').onclick = async () => {
-  const r = await gs.stageAll();
-  if (handleResult(r)) await refreshStatus();
-};
+$('#stage-all-btn').onclick = () => runIndexOp({
+  label: 'Staging all', command: 'git add .', key: 'stageAll', run: () => gs.stageAll()
+});
 
-$('#unstage-all-btn').onclick = async () => {
-  const r = await gs.unstageAll();
-  if (handleResult(r)) await refreshStatus();
-};
+$('#unstage-all-btn').onclick = () => runIndexOp({
+  label: 'Unstaging all', command: 'git reset HEAD', key: 'unstageAll', run: () => gs.unstageAll()
+});
 
 // ============================================
 // CHANGES SEARCH

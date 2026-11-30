@@ -122,7 +122,7 @@ async function refreshStatus() {
   const result = await gs.status();
   if (!result.ok) {
     setStatus('Status failed: ' + result.error);
-    return;
+    return result;
   }
   state.status = result.data;
 
@@ -143,6 +143,7 @@ async function refreshStatus() {
   renderDetachedBanner();
   renderChanges();
   updateStatusBar();
+  return result;
 }
 
 // Show/hide the detached-HEAD banner based on git status. When detached, offers a
