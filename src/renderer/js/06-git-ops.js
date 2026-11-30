@@ -33,7 +33,7 @@ async function runIndexOp({ label, command, key, run, done, clearSelection }) {
         if (state.repo === repo) status = await refreshStatus();
       }
       return result;
-    });
+    }, { local: true });
     // withLoading ends on "Ready", which would hide a failed refresh.
     if (status && !status.ok) setStatus('Status failed: ' + status.error);
     handleResult(r, done);
@@ -890,7 +890,24 @@ async function refreshRemoteTags() {
 
 $('#btn-pull').onclick = async () => {
   closeSyncMenu();
+  const repo = state.repo;
   const r = await withLoading('Pulling', () => gs.pull());
+  const conflicted = (r.ok && r.data && r.data.conflicted) || [];
+  // The pull brought conflicting changes. It is not done until they are resolved, so go
+  // straight to the resolver, as a conflicted merge or rebase does.
+  if (conflicted.length) {
+    const n = `${conflicted.length} file${conflicted.length === 1 ? '' : 's'}`;
+    if (state.repo !== repo) {
+      showToast(`The pull in ${repo ? repo.name : 'the other repository'} stopped on conflicts in ${n}.`, 'info', 8000);
+      return;
+    }
+    await refreshAll();
+    // An autostash that did not reapply leaves conflicts but nothing to Continue.
+    showToast(`Pulled, but ${n} conflict${conflicted.length === 1 ? 's' : ''} — resolve ${conflicted.length === 1 ? 'it' : 'them'}` +
+      `${state.conflicts.operation ? ', then Continue' : ''}.`, 'info', 8000);
+    openConflictResolver();
+    return;
+  }
   if (handleResult(r, 'Pulled from remote')) {
     await refreshAll();
   }

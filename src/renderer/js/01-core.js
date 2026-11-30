@@ -490,7 +490,7 @@ async function copyText(text, successMsg = 'Copied') {
 // It shows during ANY action via withLoading() with an indeterminate animation, and
 // is upgraded to a real percentage when git emits transfer progress (op:progress).
 const opProgress = {
-  _box: null, _label: null, _fill: null, _pct: null, _hideTimer: null,
+  _box: null, _label: null, _fill: null, _pct: null, _eta: null, _hideTimer: null,
   // Overlapping operations, oldest first. Each remembers what the bar last showed
   // for it ({ message, label, pct }; pct null = indeterminate), so when the newest
   // one ends — a discard started mid-push — the bar goes back to the one still
@@ -504,6 +504,7 @@ const opProgress = {
     this._label = document.getElementById('op-progress-label');
     this._fill = document.getElementById('op-progress-fill');
     this._pct = document.getElementById('op-progress-pct');
+    this._eta = document.getElementById('op-progress-eta');
   },
 
   // The newest active operation — the one the bar shows.
@@ -521,6 +522,10 @@ const opProgress = {
       // The git command behind a stepped label, on hover (it is also in the status line).
       this._label.title = op.command || '';
     }
+    if (this._eta) {
+      this._eta.textContent = op.transfer ? op.transfer.text : '';
+      this._eta.title = op.transfer ? op.transfer.title : '';
+    }
     if (op.pct == null) {
       if (this._fill) { this._fill.classList.add('indeterminate'); this._fill.style.width = ''; }
       if (this._pct) this._pct.textContent = '…';
@@ -530,10 +535,11 @@ const opProgress = {
     }
   },
 
-  // Begin an indeterminate operation with a label. Returns a handle for end().
-  begin(label) {
+  // Begin an indeterminate operation with a label. Returns a handle for end(). `local`
+  // marks one that moves nothing over the network, so streamed progress is never its own.
+  begin(label, local) {
     const message = label || 'Working';
-    const op = { message, label: message.replace(/\.\.\.$/, ''), pct: null };
+    const op = { message, label: message.replace(/\.\.\.$/, ''), pct: null, local: !!local };
     this._ops.push(op);
     this._loose = null;
     this._render(op);
@@ -542,9 +548,9 @@ const opProgress = {
 
   // Streamed progress (op:progress) carries no operation id. It belongs to the
   // oldest active operation: transfers (push/pull/fetch/clone) are the long ones
-  // that quick actions get started on top of.
+  // that quick actions get started on top of. Staging can be the older one, and is local.
   _streamTarget() {
-    return this._ops[0] || (this._loose = this._loose || { label: 'Working', pct: null });
+    return this._ops.find(o => !o.local) || (this._loose = this._loose || { label: 'Working', pct: null });
   },
 
   _streamed(op) {
@@ -573,6 +579,13 @@ const opProgress = {
     this._streamed(op);
   },
 
+  // Time left / files / size of a transfer ({ text, title }), or null once it is over.
+  setTransfer(t) {
+    const op = this._streamTarget();
+    op.transfer = t || null;
+    this._streamed(op);
+  },
+
   // Switch an operation to its next step: a short label beside the bar, the git command
   // behind it kept for the status line, and the bar back to indeterminate until that
   // command reports progress of its own.
@@ -582,6 +595,7 @@ const opProgress = {
     op.label = label;
     op.command = command || '';
     op.pct = null;
+    op.transfer = null;
     if (op === this.current()) this._render(op);
   },
 
@@ -599,6 +613,7 @@ const opProgress = {
       this._fill.style.width = '100%';
     }
     if (this._pct) this._pct.textContent = failed ? '—' : '100%';
+    if (this._eta) { this._eta.textContent = ''; this._eta.title = ''; }
     clearTimeout(this._hideTimer);
     this._hideTimer = setTimeout(() => {
       if (!this._ops.length && this._box) this._box.classList.add('hidden');
@@ -623,8 +638,8 @@ function statusForOp(op) {
   else setStatus('');
 }
 
-async function withLoading(message, fn) {
-  const op = opProgress.begin(message);
+async function withLoading(message, fn, opts) {
+  const op = opProgress.begin(message, opts && opts.local);
   statusForOp(op);
   // An operation still running underneath (a push, while a discard finishes)
   // gets its status back rather than "Ready".

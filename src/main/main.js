@@ -19,6 +19,10 @@ const { lfsOptOutPattern, appendLfsOptOuts } = require('./lib/lfs-optout');
 const { trimDiffForPrompt, buildCommitSuggestPrompt, parseCommitSuggestion } = require('./lib/commit-suggest');
 const { lastPushFromReflog, recentPushedBranches, parseMergeTargets, mergedIntoTarget } = require('./lib/recent-pushes');
 const ce = require('./lib/change-export');
+const { createTransferMonitor } = require('./lib/transfer-monitor');
+const { parseUnmergedPaths } = require('./lib/unmerged');
+const { operationInProgress, rebaseInProgress, resolveGitDir, commonGitDir, externalGitWatches } = require('./lib/git-dir');
+const { planRebase, lastDoneHash, dropSkipped, rebaseEditorScript, MESSAGES_FILE } = require('./lib/rebase-messages');
 
 // Disable hardware acceleration issues on some systems
 app.commandLine.appendSwitch('disable-features', 'OutOfBlinkCors');
@@ -250,6 +254,51 @@ function makeProgressGit(dir) {
       emitOpProgress({ method, stage, progress, processed, total, active: true });
     }
   });
+}
+
+// What setting GIT_LFS_PROGRESS for a push requires: simple-git can only add a variable by
+// being handed the whole environment, and it vets one it was handed (see
+// SIMPLE_GIT_GUARDED_ENV) where it ignores the inherited one. These allow the user's own
+// askpass/editor/pager/proxy through, exactly as they reach git when inherited. The guards
+// on *arguments* (--receive-pack and friends) are separate flags and stay on.
+const TRANSFER_UNSAFE = {
+  allowUnsafeSshCommand: true, allowUnsafeAskPass: true, allowUnsafeEditor: true,
+  allowUnsafePager: true, allowUnsafeGitProxy: true, allowUnsafeConfigPaths: true,
+  allowUnsafeDiffExternal: true, allowUnsafeTemplateDir: true
+};
+
+// Run a push/pull/fetch with its progress and time left streamed to the status bar (see
+// lib/transfer-monitor.js). `run` gets a git instance bound to the current repository and
+// must pass --progress itself, since simple-git's own progress plugin is not used: it
+// reports object counts only, drops the sizes, and knows nothing of LFS.
+async function runTransfer(method, kind, opts, run) {
+  const cwd = currentRepoPath;
+  const monitor = createTransferMonitor({
+    cwd, kind, ...opts,
+    emit: s => emitOpProgress({
+      method, stage: s.stage, progress: s.pct == null ? undefined : s.pct, active: true,
+      transfer: { text: s.text, title: s.title }
+    })
+  });
+  const g = simpleGit({
+    baseDir: cwd, config: SG_CONFIG, unsafe: TRANSFER_UNSAFE,
+    // simple-git only sees a failure when git exits non-zero *and* wrote to stderr, so one
+    // explained on stdout (a conflicted pull, a hook that refuses quietly) reads as success.
+    errors: (error, r) => error || (r.exitCode
+      ? new Error(Buffer.concat(r.stdOut).toString('utf8').trim() || `git exited with code ${r.exitCode}`)
+      : undefined)
+  });
+  g.outputHandler((_cmd, _stdout, stderr) => stderr.on('data', monitor.onStderr));
+  // Config passed through the environment is vetted key by key; leave that case inherited
+  // and go without upload progress rather than risk refusing the push.
+  if (monitor.env && !process.env.GIT_CONFIG_COUNT) g.env({ ...process.env, ...monitor.env });
+  try {
+    await monitor.begin();
+    return await run(g);
+  } finally {
+    monitor.stop();
+    emitOpProgress({ active: false, done: true });
+  }
 }
 
 function ensureGit() {
@@ -1223,8 +1272,7 @@ ipcMain.handle('repo:commitPaths', wrap(async (_, { message, paths }) => {
 
 ipcMain.handle('repo:push', wrap(async (_, opts) => {
   ensureGit();
-  const pg = makeProgressGit(currentRepoPath);
-  const args = [];
+  const args = ['--progress'];
   // A pinned lease: overwrite the remote ref only if it is still exactly `expect` (empty =
   // must not exist). Plain --force-with-lease compares against the remote-tracking ref,
   // which the background fetch keeps moving — so a teammate's commit fetched a minute ago
@@ -1253,12 +1301,8 @@ ipcMain.handle('repo:push', wrap(async (_, opts) => {
     if (!/^HEAD:refs\/heads\/[^\s:]+$/.test(String(opts.refspec))) throw new Error('Invalid refspec');
     args.push(opts.refspec);
   } else if (opts && opts.branch) args.push(opts.branch);
-  try {
-    const result = await pg.push(args.length ? args : undefined);
-    return result;
-  } finally {
-    emitOpProgress({ active: false, done: true });
-  }
+  const rev = opts && !opts.refspec && opts.branch ? String(opts.branch) : 'HEAD';
+  return await runTransfer('push', 'push', { rev, remote: opts && opts.remote }, pg => pg.push(args));
 }));
 
 // Where the current branch pushes to, and whether forcing there is safe — read once,
@@ -1284,26 +1328,32 @@ ipcMain.handle('repo:upstreamInfo', wrap(async () => {
 
 ipcMain.handle('repo:pull', wrap(async () => {
   ensureGit();
-  const pg = makeProgressGit(currentRepoPath);
+  // Its own instance: the open repository may be switched while the pull runs.
+  const g = makeGit(currentRepoPath);
+  const unmerged = async () => parseUnmergedPaths(await g.raw(['ls-files', '-z', '--unmerged']));
+  // Conflicts left from before are why git is about to refuse, not something this pull did.
+  const before = await unmerged();
+  // The index says whether it stopped on conflicts. Neither the exit code nor the output
+  // does: a merge reports them on stdout, a rebase (pull.rebase) on stderr, and an autostash
+  // that no longer applies exits 0.
+  const conflicts = async () => before.length ? [] : await unmerged();
+  let result;
   try {
-    const result = await pg.pull();
-    return result;
-  } finally {
-    emitOpProgress({ active: false, done: true });
+    result = await runTransfer('pull', 'pull', {}, pg => pg.pull(['--progress']));
+  } catch (e) {
+    const conflicted = await conflicts().catch(() => []);
+    if (!conflicted.length) throw e;
+    return { conflicted };
   }
+  const conflicted = await conflicts();
+  return conflicted.length ? { conflicted } : result;
 }));
 
 ipcMain.handle('repo:fetch', wrap(async () => {
   ensureGit();
-  const pg = makeProgressGit(currentRepoPath);
   // --prune removes remote-tracking branches that no longer exist on the remote
   // --all fetches from all configured remotes (not just origin)
-  try {
-    const result = await pg.raw(['fetch', '--all', '--prune', '--tags', '--progress']);
-    return result;
-  } finally {
-    emitOpProgress({ active: false, done: true });
-  }
+  return await runTransfer('fetch', 'fetch', {}, pg => pg.raw(['fetch', '--all', '--prune', '--tags', '--progress']));
 }));
 
 ipcMain.handle('repo:checkout', wrap(async (_, branch) => {
@@ -3285,12 +3335,7 @@ ipcMain.handle('repo:conflictState', wrap(async () => {
   const g = ensureGit();
 
   // What operation is underway?
-  let operation = null;
-  if (fs.existsSync(path.join(currentRepoPath, '.git', 'MERGE_HEAD'))) operation = 'merge';
-  else if (fs.existsSync(path.join(currentRepoPath, '.git', 'CHERRY_PICK_HEAD'))) operation = 'cherry-pick';
-  else if (fs.existsSync(path.join(currentRepoPath, '.git', 'REVERT_HEAD'))) operation = 'revert';
-  else if (fs.existsSync(path.join(currentRepoPath, '.git', 'rebase-merge'))
-        || fs.existsSync(path.join(currentRepoPath, '.git', 'rebase-apply'))) operation = 'rebase';
+  const operation = operationInProgress(currentRepoPath);
 
   // Parse `git ls-files --unmerged` for stage info.
   // Output: <mode> <hash> <stage>\t<path>
@@ -3478,44 +3523,61 @@ ipcMain.handle('repo:conflictRestoreMarkers', wrap(async (_, filePath) => {
   return true;
 }));
 
+// Run a command that would open an editor for a commit message, keeping the message git
+// prepared (":" is git's own no-op editor). There is no terminal behind this process: with no
+// GUI editor configured git starts vim, invisibly, and waits for it forever. Through gitRun
+// because simple-git refuses an editor in the environment, and for the exit code.
+//
+// An interactive rebase planned here still has messages to give out: its editor is ours.
+async function gitKeepMessage(args) {
+  const editor = args[0] === 'rebase' && fs.existsSync(rebaseMessagesPath()) ? writeRebaseEditorScript(null, null) : null;
+  let r;
+  try {
+    r = await gitRun(args, editor ? editor.env : { GIT_EDITOR: ':', GIT_SEQUENCE_EDITOR: ':' });
+  } finally {
+    if (editor) { try { fs.unlinkSync(editor.script); } catch (e) { /* best effort */ } }
+  }
+  if (r.code !== 0) throw new Error([r.out, r.err].map(s => s.trim()).filter(Boolean).join('\n') || `git ${args[0]} exited with code ${r.code}`);
+  return r.out;
+}
+
+// Which commit an operation is stopped on, as text to compare ('' for none).
+function pausedAt() {
+  const dir = resolveGitDir(currentRepoPath);
+  return ['rebase-merge/done', 'rebase-apply/next', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'MERGE_HEAD'].map(f => {
+    try { return fs.readFileSync(path.join(dir, f), 'utf8'); } catch (e) { return ''; }
+  }).join('\0');
+}
+
+const unmergedPaths = async () => parseUnmergedPaths((await gitRun(['ls-files', '-z', '--unmerged'])).out);
+
+// Move a paused operation on. Stopping again on the next commit's conflicts is an ordinary
+// outcome for a rebase of several commits, not a failure: { conflicted: [paths] }.
+async function advanceOperation(args) {
+  // Only if it moved on. A --continue refused over unresolved files, or a --skip that failed,
+  // is still on the same commit with the same conflicts.
+  const before = pausedAt();
+  try { await gitKeepMessage(args); } catch (e) {
+    const conflicted = pausedAt() === before ? [] : await unmergedPaths();
+    if (!conflicted.length) throw e;
+    return { conflicted };
+  }
+  return {};
+}
+
 // Continue / abort the ongoing operation.
 ipcMain.handle('repo:operationContinue', wrap(async () => {
-  const g = ensureGit();
-  // Detect op
-  let op = null;
-  if (fs.existsSync(path.join(currentRepoPath, '.git', 'MERGE_HEAD'))) op = 'merge';
-  else if (fs.existsSync(path.join(currentRepoPath, '.git', 'CHERRY_PICK_HEAD'))) op = 'cherry-pick';
-  else if (fs.existsSync(path.join(currentRepoPath, '.git', 'REVERT_HEAD'))) op = 'revert';
-  else if (fs.existsSync(path.join(currentRepoPath, '.git', 'rebase-merge'))
-        || fs.existsSync(path.join(currentRepoPath, '.git', 'rebase-apply'))) op = 'rebase';
-
+  ensureGit();
+  const op = operationInProgress(currentRepoPath);
   if (!op) throw new Error('No operation in progress');
 
-  if (op === 'merge') {
-    // Use git's prepared message
-    let msg = '';
-    const msgPath = path.join(currentRepoPath, '.git', 'MERGE_MSG');
-    try { if (fs.existsSync(msgPath)) msg = fs.readFileSync(msgPath, 'utf8'); } catch (e) {}
-    await g.raw(['commit', '--no-edit']);
-  } else if (op === 'cherry-pick') {
-    await g.raw(['cherry-pick', '--continue']);
-  } else if (op === 'revert') {
-    await g.raw(['revert', '--continue']);
-  } else if (op === 'rebase') {
-    await g.raw(['rebase', '--continue']);
-  }
-  return { operation: op, continued: true };
+  const r = await advanceOperation(op === 'merge' ? ['commit', '--no-edit'] : [op, '--continue']);
+  return { operation: op, continued: true, ...r };
 }));
 
 ipcMain.handle('repo:operationAbort', wrap(async () => {
   const g = ensureGit();
-  let op = null;
-  if (fs.existsSync(path.join(currentRepoPath, '.git', 'MERGE_HEAD'))) op = 'merge';
-  else if (fs.existsSync(path.join(currentRepoPath, '.git', 'CHERRY_PICK_HEAD'))) op = 'cherry-pick';
-  else if (fs.existsSync(path.join(currentRepoPath, '.git', 'REVERT_HEAD'))) op = 'revert';
-  else if (fs.existsSync(path.join(currentRepoPath, '.git', 'rebase-merge'))
-        || fs.existsSync(path.join(currentRepoPath, '.git', 'rebase-apply'))) op = 'rebase';
-
+  const op = operationInProgress(currentRepoPath);
   if (!op) throw new Error('No operation in progress');
   await g.raw([op, '--abort']);
   return { operation: op, aborted: true };
@@ -3908,7 +3970,11 @@ ipcMain.handle('repo:diskUsage', wrap(async () => {
   const win = mainWindow;
   const emit = makeProgressEmitter(win, myToken);
 
-  const gitDir = path.join(currentRepoPath, '.git');
+  // Everything big is in the shared directory; a linked worktree has only its index and its
+  // own HEAD reflog, in a folder inside it (so the total, which walks it all, counts them too).
+  const gitDir = commonGitDir(currentRepoPath);
+  const ownGitDir = resolveGitDir(currentRepoPath);
+  const isLinked = ownGitDir !== gitDir;
 
   const subdirs = {
     objects: path.join(gitDir, 'objects'),
@@ -3917,7 +3983,7 @@ ipcMain.handle('repo:diskUsage', wrap(async () => {
     logs: path.join(gitDir, 'logs'),
     refs: path.join(gitDir, 'refs'),
     hooks: path.join(gitDir, 'hooks'),
-    index: path.join(gitDir, 'index'),
+    index: path.join(ownGitDir, 'index'),
     config: path.join(gitDir, 'config')
   };
 
@@ -3987,6 +4053,7 @@ ipcMain.handle('repo:diskUsage', wrap(async () => {
         emit({ phase: 'logs', label: 'Scanning reflog', bytes: 0, files: 0 });
         const r = await dirSizeAsync(subdirs.logs, { token: myToken, label: 'logs', onProgress: (p) => emit({ phase: 'logs', label: 'Scanning reflog', bytes: p.bytes, files: p.files }) });
         sizes.logs = r.bytes;
+        if (isLinked) sizes.logs += (await dirSizeAsync(path.join(ownGitDir, 'logs'), { token: myToken, label: 'logs' })).bytes;
       }
       if (await exists(subdirs.refs)) {
         const r = await dirSizeAsync(subdirs.refs, { token: myToken, label: 'refs' });
@@ -4064,6 +4131,7 @@ ipcMain.handle('repo:diskUsage', wrap(async () => {
 
     return {
       sizes, countStats, counts,
+      sharedGitDir: isLinked ? gitDir : null,
       lfs: { installed: lfsInstalled, objectCount: lfsObjectCount, objectSize: lfsObjectSize, tracked: lfsTracked }
     };
   } catch (err) {
@@ -4280,34 +4348,29 @@ ipcMain.handle('repo:lfsFiles', wrap(async () => {
 // LFS pull (download all LFS objects for current checkout)
 ipcMain.handle('repo:lfsPull', wrap(async (_, remote) => {
   ensureGit();
-  const pg = makeProgressGit(currentRepoPath);
   const args = ['lfs', 'pull'];
   if (remote) args.push(remote);
-  try { return await pg.raw(args); }
-  finally { emitOpProgress({ active: false, done: true }); }
+  return await runTransfer('LFS pull', 'lfs-pull', {}, pg => pg.raw(args));
 }));
 
 // LFS fetch (download objects without checking out)
 ipcMain.handle('repo:lfsFetch', wrap(async (_, opts) => {
   ensureGit();
-  const pg = makeProgressGit(currentRepoPath);
   const args = ['lfs', 'fetch'];
   if (opts && opts.all) args.push('--all');
   if (opts && opts.remote) args.push(opts.remote);
-  try { return await pg.raw(args); }
-  finally { emitOpProgress({ active: false, done: true }); }
+  return await runTransfer('LFS fetch', 'lfs-fetch', { all: !!(opts && opts.all) }, pg => pg.raw(args));
 }));
 
 // LFS push (upload objects to remote)
 ipcMain.handle('repo:lfsPush', wrap(async (_, opts) => {
   ensureGit();
-  const pg = makeProgressGit(currentRepoPath);
   const remote = (opts && opts.remote) || 'origin';
   const args = ['lfs', 'push', remote];
   if (opts && opts.all) args.push('--all');
   else if (opts && opts.branch) args.push(opts.branch);
-  try { return await pg.raw(args); }
-  finally { emitOpProgress({ active: false, done: true }); }
+  return await runTransfer('LFS push', 'lfs-push',
+    { remote, rev: opts && opts.branch ? String(opts.branch) : 'HEAD', all: !!(opts && opts.all) }, pg => pg.raw(args));
 }));
 
 // LFS checkout (populate working copy from local LFS cache)
@@ -5373,13 +5436,19 @@ ipcMain.handle('repo:rebaseTodo', wrap(async (_, { onto }) => {
   const SEP = '\x1f';
   const raw = await g.raw([
     'log', '--reverse', '--no-merges',
-    `--pretty=format:%H${SEP}%h${SEP}%s${SEP}%an${SEP}%aI%x1e`,
+    `--pretty=format:%H${SEP}%h${SEP}%s${SEP}%an${SEP}%aI${SEP}%B%x1e`,
     `${base}..HEAD`
   ]);
   const commits = (raw || '').split(/\x1e\r?\n?/).map(s => s.trim()).filter(Boolean).map(line => {
-    const [hash, short, subject, author, date] = line.split(SEP);
-    return { hash, short, subject, author, date };
+    const [hash, short, subject, author, date, message] = line.split(SEP);
+    return { hash, short, subject, author, date, message: (message || '').trim() };
   });
+
+  // Lines starting with this are dropped from a message edited during a rebase, as from any
+  // message that went through an editor ("auto" picks one the message doesn't use).
+  let commentChar = '#';
+  try { commentChar = (await g.raw(['config', '--get', 'core.commentChar'])).trim() || '#'; } catch (e) {}
+  if (commentChar === 'auto') commentChar = null;
 
   // Merges are excluded from the list above (a default rebase drops them), so tell the
   // UI if any exist between base and HEAD — they will not survive the rebase.
@@ -5389,46 +5458,23 @@ ipcMain.handle('repo:rebaseTodo', wrap(async (_, { onto }) => {
     mergeCount = parseInt((m || '0').trim(), 10) || 0;
   } catch (e) {}
 
-  return { commits, base, current, mergeCount, alreadyUpToDate: false };
+  return { commits, base, current, mergeCount, commentChar, alreadyUpToDate: false };
 }));
 
-// Write the helper used as GIT_SEQUENCE_EDITOR / GIT_EDITOR during an interactive rebase.
-// Git invokes the editor as `<editor> <file>` through its own shell; we point it at
-// Electron running in plain-Node mode (ELECTRON_RUN_AS_NODE) so we don't depend on a
-// `node` or `cp` being on PATH inside a packaged app.
+// Write the helper used as GIT_SEQUENCE_EDITOR / GIT_EDITOR during an interactive rebase and
+// return how to run it. Git invokes the editor as `<editor> <file>` through its own shell; we
+// point it at Electron running in plain-Node mode (ELECTRON_RUN_AS_NODE) so we don't depend
+// on a `node` or `cp` being on PATH inside a packaged app. The path is quoted: it usually has
+// spaces on Windows.
 function writeRebaseEditorScript(todoPath, messagesPath) {
   const script = path.join(os.tmpdir(), `gitgood-rebase-editor-${Date.now()}-${Math.random().toString(36).slice(2)}.js`);
-  const lines = [
-    "'use strict';",
-    '// GitGood interactive-rebase editor shim.',
-    '// Git calls this once for the rebase todo list, then once per reword/squash step for',
-    '// the commit message. We tell them apart by the filename git hands us.',
-    "const fs = require('fs');",
-    'const target = process.argv[process.argv.length - 1];',
-    'const TODO = ' + JSON.stringify(todoPath) + ';',
-    'const MESSAGES = ' + JSON.stringify(messagesPath) + ';',
-    '',
-    "if (/git-rebase-todo$/.test(target.replace(/\\\\/g, '/'))) {",
-    "  fs.writeFileSync(target, fs.readFileSync(TODO, 'utf8'), 'utf8');",
-    '  process.exit(0);',
-    '}',
-    '',
-    '// Commit-message editor (COMMIT_EDITMSG). Consume the next queued message, if any;',
-    "// otherwise leave git's prepared message untouched.",
-    'try {',
-    "  const queue = JSON.parse(fs.readFileSync(MESSAGES, 'utf8'));",
-    '  if (Array.isArray(queue) && queue.length) {',
-    '    const next = queue.shift();',
-    "    fs.writeFileSync(MESSAGES, JSON.stringify(queue), 'utf8');",
-    "    if (typeof next === 'string') fs.writeFileSync(target, /\\n$/.test(next) ? next : next + '\\n', 'utf8');",
-    '  }',
-    "} catch (e) { /* fall back to git's own message */ }",
-    'process.exit(0);',
-    ''
-  ];
-  fs.writeFileSync(script, lines.join('\n'), 'utf8');
-  return script;
+  fs.writeFileSync(script, rebaseEditorScript(todoPath, messagesPath), 'utf8');
+  const editor = `"${process.execPath}" "${script}"`;
+  return { script, env: { ELECTRON_RUN_AS_NODE: '1', GIT_EDITOR: editor, GIT_SEQUENCE_EDITOR: editor } };
 }
+
+// The messages a paused rebase still has to give out, in git's own folder for that rebase.
+const rebaseMessagesPath = () => path.join(resolveGitDir(currentRepoPath), 'rebase-merge', MESSAGES_FILE);
 
 // A rebase inherits the whole ambient environment (it needs PATH, SystemRoot, HOME…) minus
 // what simple-git would refuse — see withoutGuardedEnv. A local rebase needs none of those,
@@ -5464,53 +5510,16 @@ ipcMain.handle('repo:rebase', wrap(async (_, opts) => {
       throw new Error('The first commit in the plan cannot be a squash or fixup — there is nothing before it to squash into.');
     }
 
-    // Todo file: one "<action> <hash> <subject>" line per commit, oldest first.
-    const todoBody = kept
-      .map(t => `${t.action} ${t.hash} ${(t.subject || '').replace(/\r?\n/g, ' ')}`)
-      .join('\n') + '\n';
-
-    // Message queue: git opens the commit-message editor once per reword, and once per
-    // squash group (a fixup never opens one). Walking the todo in order therefore queues
-    // the messages in exactly the order the editor shim will be asked for them.
-    const messages = [];
-    for (let i = 0; i < kept.length; i++) {
-      const t = kept[i];
-      if (t.action === 'reword') {
-        messages.push(typeof t.message === 'string' ? t.message : (t.subject || ''));
-      } else if (t.action === 'pick') {
-        // Does a squash group start here? Look ahead across the following squash/fixups.
-        const group = [];
-        for (let j = i + 1; j < kept.length; j++) {
-          if (kept[j].action === 'squash' || kept[j].action === 'fixup') group.push(kept[j]);
-          else break;
-        }
-        if (group.some(gg => gg.action === 'squash')) {
-          // The UI may attach a combined message to the pick that leads the group;
-          // otherwise join the subjects the way git's default squash message would.
-          if (typeof t.message === 'string' && t.message.trim()) messages.push(t.message);
-          else {
-            const parts = [t.subject || ''].concat(
-              group.filter(gg => gg.action === 'squash').map(gg => gg.subject || '')
-            );
-            messages.push(parts.filter(Boolean).join('\n\n'));
-          }
-        }
-      }
-    }
+    const plan = planRebase(kept);
 
     const stamp = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     todoPath = path.join(os.tmpdir(), `gitgood-rebase-todo-${stamp}`);
     messagesPath = path.join(os.tmpdir(), `gitgood-rebase-msgs-${stamp}.json`);
-    fs.writeFileSync(todoPath, todoBody, 'utf8');
-    fs.writeFileSync(messagesPath, JSON.stringify(messages), 'utf8');
-    scriptPath = writeRebaseEditorScript(todoPath, messagesPath);
-
-    // Git runs the editor through a shell, so quote the Electron path (it usually has
-    // spaces on Windows).
-    const editor = `"${process.execPath}" "${scriptPath}"`;
-    env.ELECTRON_RUN_AS_NODE = '1';
-    env.GIT_SEQUENCE_EDITOR = editor;
-    env.GIT_EDITOR = editor;
+    fs.writeFileSync(todoPath, plan.text, 'utf8');
+    fs.writeFileSync(messagesPath, JSON.stringify(plan.entries), 'utf8');
+    const editor = writeRebaseEditorScript(todoPath, messagesPath);
+    scriptPath = editor.script;
+    Object.assign(env, editor.env);
     args.push('-i');
   }
 
@@ -5530,9 +5539,7 @@ ipcMain.handle('repo:rebase', wrap(async (_, opts) => {
   } catch (err) {
     const msg = err.message || String(err);
     // A conflict is an expected outcome, not a failure — the conflict resolver takes over.
-    const inProgress = fs.existsSync(path.join(currentRepoPath, '.git', 'rebase-merge'))
-                    || fs.existsSync(path.join(currentRepoPath, '.git', 'rebase-apply'));
-    if (inProgress) return { rebased: false, conflicted: true, output: msg };
+    if (rebaseInProgress(currentRepoPath)) return { rebased: false, conflicted: true, output: msg };
     if (/unstaged changes|please commit or stash/i.test(msg)) {
       throw new Error('You have uncommitted changes. Commit or stash them first, or enable "Stash changes automatically".\n\nOriginal error: ' + msg);
     }
@@ -5547,15 +5554,29 @@ ipcMain.handle('repo:rebase', wrap(async (_, opts) => {
 // Skip the current commit in an in-progress rebase or cherry-pick. (Merge and revert have
 // no --skip; continue/abort are handled by repo:operationContinue / repo:operationAbort.)
 ipcMain.handle('repo:operationSkip', wrap(async () => {
-  const g = ensureGit();
-  let op = null;
-  if (fs.existsSync(path.join(currentRepoPath, '.git', 'rebase-merge'))
-   || fs.existsSync(path.join(currentRepoPath, '.git', 'rebase-apply'))) op = 'rebase';
-  else if (fs.existsSync(path.join(currentRepoPath, '.git', 'CHERRY_PICK_HEAD'))) op = 'cherry-pick';
-
-  if (!op) throw new Error('Nothing to skip — no rebase or cherry-pick in progress.');
-  await g.raw([op, '--skip']);
-  return { operation: op, skipped: true };
+  ensureGit();
+  // A rebase first: stopped on a commit, it can have a CHERRY_PICK_HEAD of its own.
+  const op = rebaseInProgress(currentRepoPath) ? 'rebase' : operationInProgress(currentRepoPath);
+  if (op !== 'rebase' && op !== 'cherry-pick') throw new Error('Nothing to skip — no rebase or cherry-pick in progress.');
+  let undo = () => {};
+  if (op === 'rebase') {
+    // The skipped commit's message goes with it. Before the skip: it may open the editor.
+    try {
+      const file = rebaseMessagesPath();
+      const had = fs.readFileSync(file, 'utf8');
+      const entries = JSON.parse(had);
+      const skipped = lastDoneHash(fs.readFileSync(path.join(path.dirname(file), 'done'), 'utf8'));
+      fs.writeFileSync(file, JSON.stringify(dropSkipped(entries, skipped)), 'utf8');
+      undo = () => { try { fs.writeFileSync(file, had, 'utf8'); } catch (e) { /* the rebase is gone */ } };
+    } catch (e) { /* no messages of ours */ }
+  }
+  const before = pausedAt();
+  let r;
+  try { r = await advanceOperation([op, '--skip']); } catch (e) {
+    if (pausedAt() === before) undo();      // nothing was skipped after all
+    throw e;
+  }
+  return { operation: op, skipped: true, ...r };
 }));
 
 // ============================================
@@ -5797,14 +5818,7 @@ ipcMain.handle('repo:reflogRestore', wrap(async (_, { hash, mode, backup }) => {
 
   // Refuse mid-operation: resetting during a rebase or merge leaves a mess that is much
   // harder to explain than the error.
-  const inProgress =
-    fs.existsSync(path.join(currentRepoPath, 'MERGE_HEAD')) ||
-    fs.existsSync(path.join(currentRepoPath, '.git', 'MERGE_HEAD')) ||
-    fs.existsSync(path.join(currentRepoPath, '.git', 'CHERRY_PICK_HEAD')) ||
-    fs.existsSync(path.join(currentRepoPath, '.git', 'REVERT_HEAD')) ||
-    fs.existsSync(path.join(currentRepoPath, '.git', 'rebase-merge')) ||
-    fs.existsSync(path.join(currentRepoPath, '.git', 'rebase-apply'));
-  if (inProgress) {
+  if (operationInProgress(currentRepoPath)) {
     throw new Error('An operation (merge, rebase, cherry-pick or revert) is in progress. Finish or abort it before restoring from the reflog.');
   }
 
@@ -5836,6 +5850,7 @@ ipcMain.handle('repo:reflogRestore', wrap(async (_, { hash, mode, backup }) => {
 // and node_modules can be enormous — watching those produces a storm of useless events.
 
 let _watcher = null;
+let _gitWatchers = [];          // the git directory, when it is not under the working tree
 let _watcherRepo = null;
 let _watchDebounce = null;
 let _watchPending = { worktree: false, gitDir: false };
@@ -5889,6 +5904,8 @@ function stopRepoWatcher() {
     try { _watcher.close(); } catch (e) { /* already gone */ }
   }
   _watcher = null;
+  for (const w of _gitWatchers) { try { w.close(); } catch (e) { /* already gone */ } }
+  _gitWatchers = [];
   _watcherRepo = null;
   clearTimeout(_watchDebounce);
   _watchDebounce = null;
@@ -5932,13 +5949,36 @@ function startRepoWatcher(repoPath) {
 
   if (_watcher) {
     _watcher.on('error', (err) => {
+      // The folder was deleted (a worktree removed while open): the end of this watcher, but
+      // no reason to stop watching the next repository.
+      const gone = !fs.existsSync(repoPath);
+      stopRepoWatcher();
+      if (gone) return;
       // A watcher that has errored is not coming back; stop rather than leak events.
       _watcherDisabled = true;
-      stopRepoWatcher();
       emitFsChanged({ unavailable: true, error: err.message || String(err) });
     });
   }
   _watcherRepo = repoPath;
+
+  // A linked worktree or a submodule: staging, commits and merges made elsewhere happen in a
+  // git directory the watcher above cannot see. These are extras — one that fails or dies (the
+  // worktree being removed) is dropped quietly and the working tree is still watched.
+  for (const t of externalGitWatches(repoPath)) {
+    try {
+      const w = fs.watch(t.dir, { recursive: t.recursive, persistent: false }, (eventType, filename) => {
+        const rel = t.toGitPath(filename);
+        if (!rel || !gitDirPathMatters(rel)) return;
+        _watchPending.gitDir = true;
+        scheduleWatchFlush();
+      });
+      w.on('error', () => {
+        try { w.close(); } catch (e) { /* already gone */ }
+        _gitWatchers = _gitWatchers.filter(x => x !== w);
+      });
+      _gitWatchers.push(w);
+    } catch (e) { /* not there, or recursive watching unavailable */ }
+  }
 }
 
 // Coalesce a burst of events into one notification. Builds and checkouts touch hundreds of
@@ -5986,10 +6026,7 @@ async function runAutoFetch() {
 
   // Never fetch in the middle of an operation — the user is mid-conflict and a fetch
   // moving remote refs underneath them is at best confusing.
-  const gitDir = path.join(currentRepoPath, '.git');
-  const midOperation = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply']
-    .some(f => fs.existsSync(path.join(gitDir, f)));
-  if (midOperation) return;
+  if (operationInProgress(currentRepoPath)) return;
 
   try {
     const remotes = await git.getRemotes(false);
@@ -6602,12 +6639,11 @@ ipcMain.handle('repo:pushTag', wrap(async (_, opts) => {
   const tag = opts && opts.tag;
   if (!tag) throw new Error('A tag name is required');
   const remote = await defaultRemoteName(opts && opts.remote);
-  const pg = makeProgressGit(currentRepoPath);
-  const args = ['push', '--porcelain'];
+  const args = ['push', '--porcelain', '--progress'];
   if (opts && opts.force) args.push('--force');
   args.push(remote, `refs/tags/${tag}`);
   try {
-    const out = await pg.raw(args);
+    const out = await runTransfer('push', 'push', { rev: 'refs/tags/' + tag, remote }, pg => pg.raw(args));
     const refs = parsePushPorcelain(out);
     const ref = refs[0] || null;
     return { remote, tag, result: ref ? ref.result : 'pushed', summary: ref ? ref.summary : '', refs };
@@ -6622,8 +6658,6 @@ ipcMain.handle('repo:pushTag', wrap(async (_, opts) => {
       throw conflict;
     }
     throw e;
-  } finally {
-    emitOpProgress({ active: false, done: true });
   }
 }));
 

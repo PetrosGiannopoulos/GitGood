@@ -182,8 +182,9 @@ async function showInteractiveRebaseDialog(onto, preloadedPlan) {
   // Working copy of the plan, in the order it will be written to the todo file.
   let rows = plan.commits.map(c => ({
     hash: c.hash, short: c.short, subject: c.subject, author: c.author,
+    original: c.message || c.subject,
     action: 'pick',
-    message: null            // set by reword, and by squash on the group leader
+    message: null            // typed for a reword, or for a squash (the whole group's message)
   }));
 
   const body = document.createElement('div');
@@ -263,7 +264,7 @@ async function showInteractiveRebaseDialog(onto, preloadedPlan) {
     const edit = e.target.closest('[data-edit]');
     if (edit && !edit.disabled) {
       const i = parseInt(edit.dataset.edit, 10);
-      promptRebaseMessage(rows[i], () => renderRows());
+      promptRebaseMessage(rows[i], plan.commentChar, () => { renderRows(); showPlanner(); });
     }
   });
 
@@ -279,7 +280,7 @@ async function showInteractiveRebaseDialog(onto, preloadedPlan) {
   resetBtn.textContent = 'Reset Plan';
   resetBtn.onclick = () => {
     rows = plan.commits.map(c => ({
-      hash: c.hash, short: c.short, subject: c.subject, author: c.author, action: 'pick', message: null
+      hash: c.hash, short: c.short, subject: c.subject, author: c.author, original: c.message || c.subject, action: 'pick', message: null
     }));
     renderRows();
   };
@@ -311,12 +312,17 @@ async function showInteractiveRebaseDialog(onto, preloadedPlan) {
     await runRebase({ onto, todo, autostash }, 'Running interactive rebase');
   };
 
-  modal.show({ title: 'Interactive Rebase', body, footer: [cancelBtn, resetBtn, okBtn] });
+  // Shown again after the message editor: there is one dialog, and the editor replaces it.
+  function showPlanner() {
+    modal.show({ title: 'Interactive Rebase', body, footer: [cancelBtn, resetBtn, okBtn] });
+  }
+  showPlanner();
 }
 
-// Small editor for a reword/squash message. Writes back onto the row and re-renders.
-function promptRebaseMessage(row, onDone) {
-  const current = row.message !== null && row.message !== undefined ? row.message : row.subject;
+// Small editor for a reword/squash message. Writes back onto the row, then `onDone` brings the
+// planner back — on Cancel too, or the whole plan would be gone.
+function promptRebaseMessage(row, commentChar, onDone) {
+  const current = row.message !== null && row.message !== undefined ? row.message : row.original;
   const body = document.createElement('div');
   body.innerHTML = `
     <p class="modal-text">Message for <code class="text-mono text-red">${escapeHtml(row.short)}</code>
@@ -330,16 +336,19 @@ function promptRebaseMessage(row, onDone) {
 
   const cancel = document.createElement('button');
   cancel.className = 'btn-medieval'; cancel.textContent = 'Cancel';
-  cancel.onclick = () => modal.hide();
+  cancel.onclick = () => onDone();
 
   const save = document.createElement('button');
   save.className = 'btn-medieval primary'; save.textContent = 'Save';
   save.onclick = () => {
     const v = ta.value.trim();
     if (!v) { showToast('A message is required', 'error'); return; }
+    if (commentChar && v.split('\n').some(l => l.startsWith(commentChar))) {
+      showToast(`Git treats a line starting with “${commentChar}” as a comment and would drop it. Put something before it.`, 'error', 7000);
+      return;
+    }
     row.message = v;
-    modal.hide();
-    if (onDone) onDone();
+    onDone();
   };
 
   modal.show({ title: 'Edit Commit Message', body, footer: [cancel, save] });

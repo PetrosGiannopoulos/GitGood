@@ -52,6 +52,18 @@ function renderConflictBanner() {
   }
 }
 
+// After Continue or Skip: done, or stopped again on the next commit's conflicts.
+async function afterOperationStep(r, done) {
+  const next = (r.ok && r.data && r.data.conflicted) || [];
+  if (!next.length) {
+    if (handleResult(r, done)) await refreshAll();
+    return;
+  }
+  await refreshAll();
+  showToast(`${done} — the next commit conflicts in ${next.length} file${next.length === 1 ? '' : 's'}. Resolve, then Continue.`, 'info', 7000);
+  openConflictResolver();
+}
+
 // Wire up the banner buttons once
 (() => {
   const viewBtn = $('#conflict-banner-view');
@@ -71,7 +83,7 @@ function renderConflictBanner() {
     });
     if (!sure) return;
     const r = await withLoading('Continuing ' + op, () => gs.operationContinue());
-    if (handleResult(r, `Continued ${op}`)) await refreshAll();
+    await afterOperationStep(r, `Continued ${op}`);
   };
 
   const skipBtn = $('#conflict-banner-skip');
@@ -87,7 +99,7 @@ function renderConflictBanner() {
     });
     if (!sure) return;
     const r = await withLoading('Skipping', () => gs.operationSkip());
-    if (handleResult(r, 'Commit skipped')) await refreshAll();
+    await afterOperationStep(r, 'Commit skipped');
   };
 
   const abortBtn = $('#conflict-banner-abort');

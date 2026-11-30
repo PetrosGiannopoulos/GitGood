@@ -782,6 +782,23 @@ html.theme-hero.hero-comic .screen {
   text-align: right;
 }
 
+/* Time left, files, size and elapsed time of a push/pull/fetch. Gives way first when the
+   window is narrow: cut with an ellipsis, full text on hover. */
+.op-progress { min-width: 0; }
+.op-progress > * { flex-shrink: 0; }
+.op-progress > .op-progress-eta {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--parchment-dim);
+  font-variant-numeric: tabular-nums;
+}
+.op-progress-eta:empty { display: none; }
+
 /* ============================================
    GIT LFS MANAGER
    ============================================ */

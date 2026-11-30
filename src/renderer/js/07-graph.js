@@ -3344,7 +3344,10 @@ wireGraphTab();
     'compressing': 'Compressing',
     'writing': 'Writing',
     'resolving': 'Resolving',
-    'remote:': 'Remote'
+    'remote:': 'Remote',
+    'filtering': 'Checking out',
+    'updating': 'Checking out',
+    'lfs': 'LFS files'
   };
 
   gs.onOpProgress((p) => {
@@ -3352,6 +3355,7 @@ wireGraphTab();
       // The withLoading wrapper around the operation will call end(); but if a
       // transfer finished without that wrapper, make sure we settle the bar.
       // We only force-complete the bar's fill here; hiding is handled by end().
+      opProgress.setTransfer(null);
       opProgress.setPercent(100);
       return;
     }
@@ -3361,6 +3365,8 @@ wireGraphTab();
     const stageRaw = (p.stage || '').toString().toLowerCase();
     const stage = STAGE_LABELS[stageRaw] || (p.stage || '');
     const label = [method, stage].filter(Boolean).join(' · ') || 'Working';
+
+    if (p.transfer) opProgress.setTransfer(p.transfer);
 
     const hasPct = typeof p.progress === 'number' && !isNaN(p.progress) && p.progress > 0;
     if (hasPct) {
@@ -3518,6 +3524,10 @@ async function refreshDiskUsage() {
   $('#disk-total-pill').textContent = fmtBytes(total);
   $('#disk-working').textContent = fmtBytes(sizes.workingTree);
   $('#disk-gitdir').textContent = fmtBytes(sizes.gitTotal);
+  // A linked worktree has no objects of its own: these are the main repository's, and deleting
+  // the worktree frees none of them.
+  $('#disk-gitdir-label').textContent = r.data.sharedGitDir ? '.git (shared)' : '.git directory';
+  $('#disk-gitdir-label').title = r.data.sharedGitDir ? `Shared with the main repository: ${r.data.sharedGitDir}` : '';
   $('#disk-packed').textContent = fmtBytes(sizes.objectsPacked);
   $('#disk-loose').textContent = fmtBytes(sizes.objectsLoose);
   $('#disk-logs').textContent = fmtBytes(sizes.logs);
