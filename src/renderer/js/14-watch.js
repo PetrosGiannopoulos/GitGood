@@ -41,6 +41,10 @@ function refreshWouldDisturbUser() {
   const active = document.activeElement;
   if (active && (active.id === 'commit-summary' || active.id === 'commit-description')) return true;
 
+  // A Unity value is being typed, or import settings are changed but not applied yet: a
+  // redraw would throw both away.
+  if (typeof unityEditBusy === 'function' && unityEditBusy()) return true;
+
   return false;
 }
 
@@ -95,7 +99,12 @@ async function runWatchRefresh() {
 // visible without clicking away and back. Skipped when a selection is active — that case
 // is already held off by refreshWouldDisturbUser, but this keeps the invariant local too.
 async function refreshSelectedFileDiff() {
-  if (state.currentTab !== 'changes' || !state.selectedFile) return;
+  if (state.currentTab !== 'changes') return;
+  // refreshWouldDisturbUser was asked before `git status` ran; a Unity value may have been
+  // opened for editing since. Redrawing now would throw it away — come back later instead.
+  if (typeof unityEditBusy === 'function' && unityEditBusy()) { scheduleWatchRefresh({ worktree: true }); return; }
+  if (typeof multiInspectorWanted === 'function' && multiInspectorWanted()) { await updateMultiInspector(true); return; }
+  if (!state.selectedFile) return;
   if (typeof partialStaging !== 'undefined' && partialStaging.selected && partialStaging.selected.size) return;
   const el = document.getElementById('diff-content');
   const prevScroll = el ? el.scrollTop : 0;

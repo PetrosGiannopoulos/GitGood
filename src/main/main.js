@@ -12,8 +12,9 @@ const { parsePushPorcelain } = require('./lib/push-porcelain');
 const { parseWorktreeList } = require('./lib/worktree-list');
 const { templateList: gitignoreTemplateList, buildGitignore, findUnityProjects } = require('./lib/gitignore-templates');
 const { FORGE_PAGE_SIZE, forgePageInfo } = require('./lib/forge-paging');
-const { smartKind, parseLfsPointer, parseUnityYaml, referencedGuids, changedValueGuids, diffUnity } = require('./lib/smart-diff');
-const { parseTextureImport, diffTextureImport } = require('./lib/texture-import');
+const { smartKind, parseLfsPointer, parseUnityYaml, referencedGuids, changedValueGuids, diffUnity, hierarchyNodeOf } = require('./lib/smart-diff');
+const { parseTextureImport, diffTextureImport, applyTextureChanges } = require('./lib/texture-import');
+const { setUnityValues, objectDocs, docLabel, multiAssetRows } = require('./lib/unity-edit');
 const { mergeUnityYaml } = require('./lib/unity-merge');
 const { lfsOptOutPattern, appendLfsOptOuts } = require('./lib/lfs-optout');
 const { trimDiffForPrompt, buildCommitSuggestPrompt, parseCommitSuggestion } = require('./lib/commit-suggest');
@@ -6411,6 +6412,160 @@ ipcMain.handle('repo:textureImport', wrap(async (_, { path: filePath, oldRev, ne
   };
   const [before, after] = await Promise.all([read(oldRev), read(newRev)]);
   return { before, after, changes: diffTextureImport(before, after) };
+}));
+
+// ---------- Editing Unity assets from the Changes tab ----------
+// The smart diff's inspector and the texture import panel can write back what they show
+// (lib/unity-edit.js). Always the *working tree* copy — never the index or a commit — and only
+// ever one value per line rewritten, so the change that appears in Changes is exactly the edit.
+// Unity notices the file on its next focus: a .meta reimports the texture, a scene that is open
+// in the Editor asks whether to reload.
+
+function worktreeFile(relPath) {
+  if (!currentRepoPath) throw new Error('No repository open');
+  if (!relPath) throw new Error('Path required');
+  const root = path.resolve(currentRepoPath);
+  const full = path.resolve(root, relPath);
+  if (!full.startsWith(root + path.sep)) throw new Error('Path is outside the repository');
+  return full;
+}
+
+// A working-tree Unity text file, or a reason it must not be edited. Decoding is strict
+// UTF-8 (as the smart merge's): a file that is not valid would come back with U+FFFD in it.
+const _utf8Strict = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+function readWorktreeUnityText(relPath) {
+  const full = worktreeFile(relPath);
+  if (!fs.existsSync(full)) throw new Error(`${relPath} is not on disk`);
+  if (fs.statSync(full).size > MAX_UNITY_BYTES) throw new Error(`${relPath} is too large to edit here`);
+  const buf = fs.readFileSync(full);
+  if (buf.length <= 1024 && parseLfsPointer(buf.toString('utf8'))) {
+    throw new Error(`${relPath} is an LFS pointer — its content was never downloaded (git lfs pull)`);
+  }
+  if (buf.subarray(0, 8000).includes(0)) {
+    throw new Error(`${relPath} is serialized as binary — set Asset Serialization to Force Text to edit it here`);
+  }
+  let text;
+  try { text = _utf8Strict.decode(buf); } catch (e) { throw new Error(`${relPath} is not valid UTF-8 — not edited`); }
+  return { full, text };
+}
+
+// Written beside the file and renamed over it, so Unity (or a crash) never sees half a scene.
+function writeWorktreeText(full, text) {
+  const tmp = full + '.gitgood-edit';
+  try {
+    fs.writeFileSync(tmp, text, 'utf8');
+    fs.renameSync(tmp, full);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch (_) {}
+    fs.writeFileSync(full, text, 'utf8');   // a rename refused (file held open): write in place
+  }
+}
+
+// Names for a set of property values: asset GUIDs → paths, and in-file fileIDs → "Owner (Type)".
+async function unityValueNames(docs, values, guidPaths) {
+  const guids = new Set(), fids = new Set();
+  for (const v of values) {
+    const m = /^\{fileID: (-?\d+)(?:, guid: ([0-9a-f]{32}), type: \d+)?\}$/.exec(v || '');
+    if (!m || m[1] === '0') continue;
+    if (m[2]) guids.add(m[2]); else fids.add(m[1]);
+  }
+  const g = [...guids].slice(0, 300);
+  const assetPaths = Object.assign(withPackageGuids(await resolveGuids(g), g), guidPaths);
+  const objectNames = {};
+  for (const id of fids) {
+    const d = docs.get(id);
+    if (!d) continue;
+    const owner = hierarchyNodeOf(docs, id);
+    const on = owner && docs.get(owner) && docs.get(owner).name;
+    const label = docLabel(d, guidPaths);
+    objectNames[id] = owner && owner !== id && on ? `${on} (${label})` : (d.name || label);
+  }
+  return { assetPaths, objectNames };
+}
+
+// Write property values. files: [{ path, edits: [{ doc, prop, value, expect }] }] →
+// [{ path, results: [{ ok, error? }], error? }]. A file is written only if an edit landed.
+ipcMain.handle('unity:setValues', wrap(async (_, { files }) => {
+  ensureGit();
+  const out = [];
+  for (const f of (files || []).slice(0, 500)) {
+    try {
+      const { full, text } = readWorktreeUnityText(f.path);
+      const r = setUnityValues(text, f.edits || []);
+      if (r.results.some(x => x.ok) && r.text !== text) writeWorktreeText(full, r.text);
+      out.push({ path: f.path, results: r.results });
+    } catch (e) {
+      out.push({ path: f.path, error: e.message, results: (f.edits || []).map(() => ({ ok: false, error: e.message })) });
+    }
+  }
+  return out;
+}));
+
+// Every component of one object in the working-tree file, every property — the inspector's
+// "All properties", which the diff alone cannot show (it only carries what changed).
+ipcMain.handle('unity:objectProps', wrap(async (_, { path: filePath, node }) => {
+  ensureGit();
+  const { text } = readWorktreeUnityText(filePath);
+  const docs = parseUnityYaml(text);
+  const refGuids = referencedGuids(docs);
+  const guidPaths = withPackageGuids(await resolveGuids(refGuids), refGuids);
+  const components = objectDocs(docs, node, guidPaths);
+  const names = await unityValueNames(docs, components.flatMap(c => c.props.map(p => p[1])), guidPaths);
+  return Object.assign({ components }, names);
+}));
+
+// Import settings of several textures, as they are on disk now (the editor's starting point).
+// paths are the textures, not their .meta files.
+ipcMain.handle('unity:textureSettings', wrap(async (_, { paths }) => {
+  ensureGit();
+  return (paths || []).slice(0, 2000).map(p => {
+    try {
+      const full = worktreeFile(p + '.meta');
+      if (!fs.existsSync(full)) return { path: p, error: 'No .meta file (not in a Unity project, or Unity has not imported it yet)' };
+      const settings = parseTextureImport(fs.readFileSync(full, 'utf8'));
+      return settings ? { path: p, settings } : { path: p, error: 'The .meta holds no texture import settings' };
+    } catch (e) { return { path: p, error: e.message }; }
+  });
+}));
+
+// Apply import-setting changes ({ field, value, platform? }) to every texture's .meta.
+ipcMain.handle('unity:setTextureSettings', wrap(async (_, { paths, changes }) => {
+  ensureGit();
+  if (!Array.isArray(changes) || !changes.length) throw new Error('Nothing to change');
+  return (paths || []).slice(0, 2000).map(p => {
+    try {
+      const { full, text } = readWorktreeUnityText(p + '.meta');
+      const r = applyTextureChanges(text, changes);
+      if (r.error) return { path: p, error: r.error };
+      if (r.text !== text) writeWorktreeText(full, r.text);
+      return { path: p, ok: true, settings: parseTextureImport(r.text) };
+    } catch (e) { return { path: p, error: e.message }; }
+  });
+}));
+
+// Several Unity assets at once: every property that changed (HEAD → working tree) in any of
+// them, with its value in each selected file that has it (lib/unity-edit.js multiAssetRows).
+const MULTI_ASSET_MAX_FILES = 100;
+ipcMain.handle('unity:multiAssets', wrap(async (_, { paths }) => {
+  ensureGit();
+  const files = [], errors = [];
+  const list = (paths || []).slice(0, MULTI_ASSET_MAX_FILES);
+  for (const p of list) {
+    try {
+      const { text } = readWorktreeUnityText(p);
+      const head = await readRevBytes('HEAD', p, MAX_UNITY_BYTES);
+      let before = null;
+      if (head.exists && head.buf && !head.buf.subarray(0, 8000).includes(0)) before = parseUnityYaml(head.buf.toString('utf8'));
+      files.push({ path: p, before, after: parseUnityYaml(text) });
+    } catch (e) { errors.push({ path: p, error: e.message }); }
+  }
+  const refGuids = [...new Set(files.flatMap(f => referencedGuids(f.before, f.after)))];
+  const guidPaths = withPackageGuids(await resolveGuids(refGuids), refGuids);
+  for (const f of files) f.guidPaths = guidPaths;
+  const res = multiAssetRows(files);
+  const values = res.rows.flatMap(r => r.entries.map(e => e.value));
+  const { assetPaths } = await unityValueNames(new Map(), values, guidPaths);
+  return Object.assign(res, { errors, assetPaths, skipped: Math.max(0, (paths || []).length - list.length) });
 }));
 
 // Unity's built-in resources (default meshes, Default-Material, Arial) have fixed GUIDs and

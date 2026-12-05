@@ -967,6 +967,9 @@ function updateSelectionBar() {
   } else {
     bar.classList.remove('visible');
   }
+  // Several Unity files selected → the diff pane becomes one inspector for all of them
+  // (26-unity-edit.js); back to one → that file's diff. A no-op when nothing changed.
+  if (typeof updateMultiInspector === 'function') updateMultiInspector();
 }
 
 function classifyByCode(code) {
@@ -1316,6 +1319,12 @@ function rangeKeys(fromKey, toKey) {
 async function selectFile(path, staged) {
   state.selectedFile = path;
   state.selectedFileStaged = staged;
+  // While several Unity files are selected the pane is their shared inspector; a re-select
+  // from a refresh or a view toggle redraws that rather than one file's diff.
+  if (typeof multiInspectorWanted === 'function') {
+    if (multiInspectorWanted()) return updateMultiInspector(true);
+    multiInspectorLeave();
+  }
   // Clear all selection visuals first
   $$('.file-item').forEach(el => {
     el.classList.remove('selected');
@@ -1353,6 +1362,12 @@ async function selectFile(path, staged) {
 
   const wsOpts = { ignoreWhitespace: !!state.diffIgnoreWhitespace };
   const result = staged ? await gs.diffStaged(path, wsOpts) : await gs.diffUnstaged(path, wsOpts);
+  // A redraw of the file already shown, arriving while one of its Unity values is open for
+  // editing (opened during the await above): keep the editor, and refresh once it is done.
+  if (state.diffRenderedKey === renderKey && typeof unityEditBusy === 'function' && unityEditBusy()) {
+    if (typeof scheduleWatchRefresh === 'function') scheduleWatchRefresh({ worktree: true });
+    return;
+  }
   if (!result.ok) {
     $('#diff-content').innerHTML = `<div class="empty-state"><p class="text-red">${escapeHtml(result.error)}</p></div>`;
     return;

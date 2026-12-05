@@ -48,13 +48,20 @@ function parseLfsPointer(text) {
 // reader wants to compare at.
 const DOC_HEADER = /^--- !u!(\d+) &(-?\d+)( stripped)?/;
 
-function flattenDocument(lines) {
+// `locs`, when given, is filled with where each key's value sits — key → { line, end, col,
+// empty } (line indices into `lines`; `col` is where the value starts on `line`; `end` is the
+// last continuation line) — so lib/unity-edit.js can rewrite a value by the very key the diff
+// showed. A key with no value on its line (`spritePackingTag:`, or a parent map) is recorded
+// with `empty`, since it may be an empty scalar.
+function flattenDocument(lines, locs) {
   const props = new Map();
   const stack = [];        // { indent, key, item, count }
   let lastKey = null;
+  let lineNo = 0;          // the line being read, for `locs`
   const pathOf = () => stack.reduce((p, fr) => fr.item ? p + fr.key : (p ? p + '.' + fr.key : fr.key), '');
 
-  const keyLine = (indent, text) => {
+  // `at` is the column `text` starts at on the raw line.
+  const keyLine = (indent, text, at) => {
     while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
     const colon = text.indexOf(': ');
     const key = colon >= 0 ? text.slice(0, colon) : (text.endsWith(':') ? text.slice(0, -1) : null);
@@ -64,18 +71,25 @@ function flattenDocument(lines) {
       if (lastKey !== null) {
         const prev = props.get(lastKey);
         props.set(lastKey, /^"/.test(prev) && /(^|[^\\])(\\\\)*\\$/.test(prev) ? prev.slice(0, -1) + text : prev + ' ' + text);
+        if (locs && locs.has(lastKey)) locs.get(lastKey).end = lineNo;
       }
       return;
     }
     const value = colon >= 0 ? text.slice(colon + 2) : '';
-    if (value === '') { stack.push({ indent, key, item: false, count: 0 }); lastKey = null; return; }
     const p = pathOf();
-    lastKey = p ? p + '.' + key : key;
+    const full = p ? p + '.' + key : key;
+    if (value === '') {
+      if (locs) locs.set(full, { line: lineNo, end: lineNo, col: at + key.length + 1, empty: true });
+      stack.push({ indent, key, item: false, count: 0 }); lastKey = null; return;
+    }
+    lastKey = full;
     props.set(lastKey, value);
+    if (locs) locs.set(lastKey, { line: lineNo, end: lineNo, col: at + colon + 2, empty: false });
   };
 
-  for (const raw of lines) {
-    const line = raw.replace(/\r$/, '');
+  for (let i = 0; i < lines.length; i++) {
+    lineNo = i;
+    const line = String(lines[i]).replace(/\r$/, '');
     if (!line.trim()) continue;
     const indent = line.length - line.trimStart().length;
     const text = line.trim();
@@ -89,13 +103,17 @@ function flattenDocument(lines) {
       stack.push({ indent, key: `[${idx}]`, item: true, count: 0 });
       const rest = text.slice(1).trim();
       if (!rest) continue;
+      const restAt = indent + text.length - text.slice(1).trimStart().length;
       // `- {x: 1, y: 2}` is one scalar (a flow map), not a key — it only looks like one.
       const flow = rest[0] === '{' || rest[0] === '[' || rest[0] === '"' || rest[0] === "'";
-      if (!flow && (rest.indexOf(': ') >= 0 || rest.endsWith(':'))) keyLine(indent + 2, rest);
-      else { lastKey = pathOf(); props.set(lastKey, rest); }
+      if (!flow && (rest.indexOf(': ') >= 0 || rest.endsWith(':'))) keyLine(indent + 2, rest, restAt);
+      else {
+        lastKey = pathOf(); props.set(lastKey, rest);
+        if (locs) locs.set(lastKey, { line: i, end: i, col: restAt, empty: false });
+      }
       continue;
     }
-    keyLine(indent, text);
+    keyLine(indent, text, indent);
   }
   for (const [k, v] of props) props.set(k, decodeYamlScalar(v));
   return props;
@@ -481,4 +499,4 @@ function changedValueGuids(result) {
   return Array.from(out);
 }
 
-module.exports = { LFS_POINTER_PREFIX, smartKind, parseLfsPointer, parseUnityYaml, flattenDocument, decodeYamlScalar, referencedGuids, changedValueGuids, diffUnity };
+module.exports = { LFS_POINTER_PREFIX, DOC_HEADER, smartKind, parseLfsPointer, parseUnityYaml, flattenDocument, decodeYamlScalar, referencedGuids, changedValueGuids, diffUnity, hierarchyNodeOf, hierarchyOf, fileIdOf, baseName };

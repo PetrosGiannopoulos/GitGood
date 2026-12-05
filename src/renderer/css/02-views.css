@@ -2454,3 +2454,72 @@ body.diff-popout-open .toast-container { z-index: 9710; }
 .sdu-others { margin-top: 10px; }
 .sdu-others > summary { cursor: pointer; padding: 4px 0; font-size: 11px; color: var(--muted-text); }
 .sdu-others > summary:hover { color: var(--gold-accent); }
+
+/* ---- Editing Unity assets (26-unity-edit.js) ---- */
+.uedit-hint { font-size: 10px; color: var(--gold-accent); border: 1px dashed color-mix(in srgb, var(--gold-accent) 55%, transparent); padding: 0 6px; border-radius: 2px; cursor: help; white-space: nowrap; }
+[data-uedit], [data-umulti] { cursor: text; text-decoration: underline dotted color-mix(in srgb, var(--gold-accent) 55%, transparent); text-underline-offset: 3px; }
+[data-uedit]:hover, [data-umulti]:hover { background: color-mix(in srgb, var(--gold-accent) 10%, transparent); }
+.uedit-open, .uedit-open:hover { text-decoration: none; background: color-mix(in srgb, var(--gold-accent) 8%, transparent); }
+.uedit-box { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.uedit-field { font-family: var(--font-mono); font-size: 11px; color: var(--text); background: var(--bg); border: 1px solid var(--gold-accent); border-radius: 2px; padding: 1px 5px; min-width: 120px; }
+.uedit-field.uedit-num { min-width: 70px; width: 90px; }
+.uedit-area { min-width: 260px; width: 100%; resize: vertical; }
+.uedit-field.bad, .utex-in.bad { border-color: var(--crusader-red-bright); box-shadow: 0 0 0 1px var(--crusader-red); }
+.uedit-vec { display: inline-flex; align-items: center; gap: 3px; color: var(--muted-text); font-size: 10px; }
+.uedit-vec .uedit-field { min-width: 0; width: 64px; }
+.uedit-color { width: 26px; height: 18px; padding: 0; border: 1px solid var(--border); background: none; cursor: pointer; }
+.uedit-keys { font-size: 9px; color: var(--muted-text); white-space: nowrap; }
+.uedit-saving { opacity: .6; }
+.uedit-saved { animation: uedit-saved 1.4s ease-out; }
+@keyframes uedit-saved { from { background: color-mix(in srgb, var(--added) 35%, transparent); } to { background: transparent; } }
+.sdu-act { width: 1%; white-space: nowrap; }
+.uedit-revert { background: none; border: 1px solid transparent; color: var(--muted-text); cursor: pointer; padding: 0 4px; font-size: 12px; line-height: 1.2; border-radius: 2px; }
+.uedit-revert:hover { color: var(--gold-accent); border-color: var(--border); }
+.uedit-revert:disabled { opacity: .4; cursor: default; }
+.uall-btn { margin-left: 6px; font-size: 10px; padding: 1px 7px; }
+.uall-btn.active { color: var(--gold-accent); border-color: var(--gold-accent); }
+.sdu-group > summary .uall-btn { margin-left: 8px; }
+.uall-filter { width: 100%; margin: 4px 0 6px; }
+.uall-comp > summary .sdu-count { margin-left: auto; }
+
+/* Texture import settings editor */
+.imgdiff-unity-edit:empty { display: none; }
+.imgdiff-unity-edit { margin: 0 0 10px; }
+.utex-toggle { margin-left: auto; font-size: 10px; padding: 1px 8px; }
+.utex-toggle.active { color: var(--gold-accent); border-color: var(--gold-accent); }
+.utex { border: 1px solid var(--border); border-left: 3px solid var(--gold-accent); padding: 8px 10px; background: color-mix(in srgb, var(--gold-accent) 3%, transparent); }
+.utex.dirty { border-left-color: var(--added); }
+.utex-note { font-size: 11px; color: var(--muted-text); margin-bottom: 6px; }
+.utex-note b { color: var(--text); }
+.utex-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 4px 18px; }
+.utex-row { display: flex; align-items: center; gap: 8px; font-size: 11px; min-height: 22px; }
+.utex-label { color: var(--text-dim); flex: 0 0 150px; }
+.utex-in { font-family: var(--font-mono); font-size: 11px; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 2px; padding: 1px 4px; max-width: 100%; }
+select.utex-in { flex: 1; min-width: 0; }
+.utex-in.utex-num { width: 80px; }
+.utex-in.dirty { border-color: var(--added); box-shadow: inset 3px 0 0 var(--added); }
+.utex-in:disabled { opacity: .45; }
+.utex-tabs { display: flex; flex-wrap: wrap; gap: 2px; margin: 10px 0 6px; border-bottom: 1px solid var(--border); }
+.utex-tab { background: none; border: 1px solid transparent; border-bottom: none; color: var(--muted-text); font-size: 11px; padding: 3px 10px; cursor: pointer; border-radius: 2px 2px 0 0; }
+.utex-tab:hover { color: var(--text); }
+.utex-tab.active { color: var(--gold-accent); border-color: var(--border); background: var(--bg); margin-bottom: -1px; }
+.utex-tab.on::after { content: ' •'; color: var(--gold-accent); }
+.utex-errors { margin-top: 6px; font-size: 11px; color: var(--crusader-red-bright); }
+.utex-errors span { text-decoration: underline dotted; cursor: help; }
+.utex-foot { display: flex; align-items: center; gap: 8px; margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--border); }
+.utex-pending { font-size: 11px; color: var(--muted-text); margin-right: auto; }
+.utex.dirty .utex-pending { color: var(--added); }
+.utex-apply { padding: 3px 14px; font-size: 11px; }
+.utex-apply:disabled { opacity: .45; cursor: default; }
+
+/* Several files selected */
+.umulti { padding: 10px 12px; }
+.umulti-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.umulti-n { color: var(--text); }
+.sdu-chip.quiet { opacity: .7; }
+.umulti-sec { margin-bottom: 16px; }
+.umulti-sec-title { font-size: 10px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted-text); margin-bottom: 6px; }
+.umulti-block > summary { gap: 8px; }
+.umulti-block .sdu-path { color: var(--muted-text); }
+.umulti-mixed { color: var(--muted-text); font-style: italic; }
+.umulti-files { width: 1%; white-space: nowrap; color: var(--muted-text); font-size: 10px; cursor: help; }

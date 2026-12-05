@@ -48,6 +48,12 @@ const api = {
   unityMergePreview: (opts) => ipcRenderer.invoke('repo:unityMergePreview', opts),
   unityPackageGuids: (guids) => ipcRenderer.invoke('repo:unityPackageGuids', { guids }),
   textureImport: (opts) => ipcRenderer.invoke('repo:textureImport', opts),
+  // Editing Unity assets in the working tree (26-unity-edit.js)
+  unitySetValues: (files) => ipcRenderer.invoke('unity:setValues', { files }),
+  unityObjectProps: (opts) => ipcRenderer.invoke('unity:objectProps', opts),
+  unityTextureSettings: (paths) => ipcRenderer.invoke('unity:textureSettings', { paths }),
+  unitySetTextureSettings: (paths, changes) => ipcRenderer.invoke('unity:setTextureSettings', { paths, changes }),
+  unityMultiAssets: (paths) => ipcRenderer.invoke('unity:multiAssets', { paths }),
 
   // Staging
   stage: (files) => ipcRenderer.invoke('repo:stage', files),

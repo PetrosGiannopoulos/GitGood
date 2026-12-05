@@ -2234,6 +2234,8 @@ async function hydrateImageDiffs(root) {
         before,
         after,
         unity: imp && imp.ok && (imp.data.before || imp.data.after) ? imp.data : null,
+        // The import settings can be edited when the new side is the working tree's .meta.
+        editable: newRev === 'WORKTREE' && !!(imp && imp.ok && imp.data.after),
       });
     } catch (err) {
       node.innerHTML = `<div class="imgdiff-error">Could not load the image: ${escapeHtml(err.message || String(err))}</div>`;
@@ -2335,8 +2337,15 @@ function renderImageDiff(node, data) {
   }
   const tooLarge = (before && before.tooLarge) || (after && after.tooLarge);
   if (tooLarge) {
+    // No pixels, but the import settings still apply — and big source files are exactly the
+    // ones whose Max Size matters — so the Unity panel and its editor stay.
     node.innerHTML = `<div class="imgdiff-error">This image is too large to preview ` +
-      `(${escapeHtml(formatBytes((after || before).bytes))}).</div>`;
+      `(${escapeHtml(formatBytes((after || before).bytes))}).</div>` +
+      (data.unity ? `<div class="imgdiff-unity">${textureImportHtml(data.unity, {})}</div>` : '') +
+      (data.editable ? `<div class="imgdiff-unity-edit" data-path="${escapeHtml(data.path)}"></div>` : '');
+    const head = data.editable && node.querySelector('.imgu-head');
+    if (head && typeof textureEditToggleHtml === 'function') head.insertAdjacentHTML('beforeend', textureEditToggleHtml(data.path));
+    if (data.editable && typeof wireTextureEditor === 'function') wireTextureEditor(node, data.path);
     return;
   }
 
@@ -2374,6 +2383,7 @@ function renderImageDiff(node, data) {
       <span class="imgdiff-meta" id="imgdiff-dims"></span>
     </div>
     <div class="imgdiff-unity"></div>
+    ${data.editable ? `<div class="imgdiff-unity-edit" data-path="${escapeHtml(data.path)}"></div>` : ''}
     ${modeBar}
     <div class="imgdiff-stage mode-side">
       ${identical ? '' : `<div class="imgdiff-pane before">
@@ -2402,8 +2412,12 @@ function renderImageDiff(node, data) {
     if (measured.after) parts.push(`${identical ? '' : 'after '}${measured.after}`);
     if (dims) dims.textContent = parts.join('  →  ');
     if (unityBox) unityBox.innerHTML = textureImportHtml(data.unity, identical ? { before: sizes.after, after: sizes.after } : sizes);
+    // The edit toggle rides in the panel's header, which this redraws as the images measure.
+    const head = unityBox && data.editable && unityBox.querySelector('.imgu-head');
+    if (head && typeof textureEditToggleHtml === 'function') head.insertAdjacentHTML('beforeend', textureEditToggleHtml(data.path));
   };
   report();
+  if (data.editable && typeof wireTextureEditor === 'function') wireTextureEditor(node, data.path);
   node.querySelectorAll('.imgdiff-img').forEach(img => {
     const which = img.getAttribute('alt');
     const done = () => {
@@ -2570,6 +2584,8 @@ async function loadSmartDiff(node, target) {
     const r = await gs.smartDiff({ path: filePath, oldRev, newRev });
     if (!r.ok) { target.innerHTML = `<div class="imgdiff-error">${escapeHtml(r.error || 'Could not read this file')}</div>`; return; }
     done();
+    // Only the working-tree side can be edited: an index or commit is not a file to write.
+    r.data.editable = newRev === 'WORKTREE' && !!(r.data.after && r.data.after.exists);
     if (r.data.kind === 'unity') renderUnityDiff(target, filePath, r.data, node.dataset.full === '1');
     else target.innerHTML = smartBinaryCardHtml(filePath, r.data);
   } catch (err) {
@@ -2684,14 +2700,31 @@ function prettyUnityValue(v, refs) {
 
 const SDU_MARK = { added: '+', removed: '−', modified: '~' };
 
+// The attributes that make a value cell editable (26-unity-edit.js wires them, delegated).
+// `edit` is { path } when the diff's new side is the working tree, else null. References are
+// never editable — there is no picker that could choose an asset honestly.
+function unityEditAttrs(edit, doc, prop, value) {
+  if (!edit || value == null || /^\{fileID: /.test(value) || !/^(-?\d|[^{[]|\{[^{}]*\}$)/.test(value)) return '';
+  return ` data-uedit="1" data-uedit-path="${escapeHtml(edit.path)}" data-doc="${escapeHtml(doc)}"` +
+    ` data-prop="${escapeHtml(prop)}" data-value="${escapeHtml(value)}" title="Click to edit — writes the working-tree file"`;
+}
+
 // The components that changed on one object, each with its properties before → after.
-function unityCompsHtml(g, refs) {
+function unityCompsHtml(g, refs, edit) {
   return g.components.map(c => {
+    const ed = (ch) => unityEditAttrs(edit, c.id, ch.prop, ch.after);
+    // ↶ puts the old value back — the one-property undo of a change.
+    const back = (ch) => {
+      const a = ed(ch);
+      return a && ch.before != null && unityEditAttrs(edit, c.id, ch.prop, ch.before)
+        ? `<button class="uedit-revert" type="button" data-urevert="1" data-uedit-path="${escapeHtml(edit.path)}" data-doc="${escapeHtml(c.id)}"` +
+          ` data-prop="${escapeHtml(ch.prop)}" data-value="${escapeHtml(ch.after)}" data-before="${escapeHtml(ch.before)}" title="Put the old value back">↶</button>` : '';
+    };
     const rows = c.changes.map(ch =>
       `<tr><td class="sdu-prop" title="${escapeHtml(ch.prop)}">${escapeHtml(prettyUnityProp(ch.prop))}</td>` +
       (c.status === 'modified'
-        ? `<td class="sdu-before">${prettyUnityValue(ch.before, refs)}</td><td class="sdu-arrow">→</td><td class="sdu-after">${prettyUnityValue(ch.after, refs)}</td>`
-        : `<td class="sdu-${c.status === 'added' ? 'after' : 'before'}" colspan="3">${prettyUnityValue(c.status === 'added' ? ch.after : ch.before, refs)}</td>`) +
+        ? `<td class="sdu-before">${prettyUnityValue(ch.before, refs)}</td><td class="sdu-arrow">→</td><td class="sdu-after"${ed(ch)}>${prettyUnityValue(ch.after, refs)}</td><td class="sdu-act">${back(ch)}</td>`
+        : `<td class="sdu-${c.status === 'added' ? 'after' : 'before'}" colspan="3"${c.status === 'added' ? ed(ch) : ''}>${prettyUnityValue(c.status === 'added' ? ch.after : ch.before, refs)}</td>`) +
       `</tr>`).join('');
     const more = c.totalChanges > c.changes.length ? `<div class="sdu-more">…and ${c.totalChanges - c.changes.length} more</div>` : '';
     const n = c.status === 'modified' ? `${c.totalChanges} change${c.totalChanges === 1 ? '' : 's'}` : `${c.totalChanges} propert${c.totalChanges === 1 ? 'y' : 'ies'}`;
@@ -2701,17 +2734,66 @@ function unityCompsHtml(g, refs) {
   }).join('');
 }
 
+// Where the "All properties" view of one object is drawn; 26-unity-edit.js fills it.
+function unityAllPropsPlaceholder(filePath, nodeId) {
+  return `<div class="uall-host" data-uedit-path="${escapeHtml(filePath)}" data-node="${escapeHtml(nodeId)}">` +
+    `<div class="smartdiff-load"><span class="loading"></span> Reading every property…</div></div>`;
+}
+
+// The flat list's per-object "All properties" toggle (materials, clips, a scene's settings).
+function unityWireGroupAllProps(node, groups, refs, edit, memo) {
+  const byId = new Map(groups.map(g => [String(g.id), g]));
+  const draw = (det) => {
+    const id = det.dataset.gid;
+    const box = det.querySelector('.sdu-comps');
+    const btn = det.querySelector('[data-uall-group]');
+    const all = memo.allGroups.has(id);
+    if (btn) { btn.textContent = all ? '◆ Changes only' : '☰ All properties'; btn.classList.toggle('active', all); }
+    if (all) {
+      box.innerHTML = unityAllPropsPlaceholder(edit.path, id);
+      if (typeof unityLoadAllProps === 'function') unityLoadAllProps(box.querySelector('.uall-host'));
+    } else if (byId.has(id)) box.innerHTML = unityCompsHtml(byId.get(id), refs, edit);
+  };
+  node.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-uall-group]');
+    if (!btn || !node.contains(btn)) return;
+    e.preventDefault();
+    e.stopPropagation();   // the button sits in a <summary>: do not fold the group too
+    const id = btn.dataset.uallGroup;
+    if (memo.allGroups.has(id)) memo.allGroups.delete(id); else memo.allGroups.add(id);
+    const det = btn.closest('.sdu-group');
+    det.open = true;
+    draw(det);
+  });
+  node.querySelectorAll('.sdu-group[data-gid]').forEach(det => { if (memo.allGroups.has(det.dataset.gid)) { det.open = true; draw(det); } });
+}
+
 const unityGroupSearch = (g) => [g.name, g.path, g.kind, ...g.components.map(c => c.type + ' ' + c.changes.map(x => x.prop).join(' '))].join(' ').toLowerCase();
 
 // One block per object, as a flat list — for assets with no hierarchy (a material, an
 // animation clip) and for a scene's objects that sit outside it (RenderSettings…).
-function unityGroupListHtml(groups, openFirst, refs) {
+function unityGroupListHtml(groups, openFirst, refs, edit) {
   return groups.map((g, gi) =>
-    `<details class="sdu-group ${g.status}"${gi < openFirst ? ' open' : ''} data-search="${escapeHtml(unityGroupSearch(g))}">` +
+    `<details class="sdu-group ${g.status}"${gi < openFirst ? ' open' : ''} data-search="${escapeHtml(unityGroupSearch(g))}" data-gid="${escapeHtml(g.id)}">` +
       `<summary><span class="sdu-mark ${g.status}">${SDU_MARK[g.status]}</span>` +
         `<span class="sdu-title">${g.path ? `<span class="sdu-path">${escapeHtml(g.path)}/</span>` : ''}<span class="sdu-name">${escapeHtml(g.name)}</span></span>` +
-        `<span class="sdu-kind">${escapeHtml(g.kind || '')}</span></summary>` +
-      `<div class="sdu-comps">${unityCompsHtml(g, refs)}</div></details>`).join('');
+        `<span class="sdu-kind">${escapeHtml(g.kind || '')}</span>` +
+        (edit && g.status !== 'removed' ? `<button class="mini-btn uall-btn" type="button" data-uall-group="${escapeHtml(g.id)}" title="Every property of this object, editable">☰ All properties</button>` : '') +
+      `</summary>` +
+      `<div class="sdu-comps">${unityCompsHtml(g, refs, edit)}</div></details>`).join('');
+}
+
+// What a Unity view was showing, per file and side, so a redraw — the watcher re-renders the
+// diff after every save, including the edits made here — keeps the selected object, the
+// expanded rows and the "All properties" view instead of jumping back to the first change.
+const _unityViewMemo = new Map();
+const UNITY_VIEW_MEMO_MAX = 40;
+function unityViewMemo(key) {
+  if (!_unityViewMemo.has(key)) {
+    if (_unityViewMemo.size >= UNITY_VIEW_MEMO_MAX) _unityViewMemo.delete(_unityViewMemo.keys().next().value);
+    _unityViewMemo.set(key, { selected: null, open: null, all: null, allGroups: new Set(), filter: '', inspScroll: 0, hierScroll: 0 });
+  }
+  return _unityViewMemo.get(key);
 }
 
 // Which hierarchy the Unity view last showed: 'changes' (changed objects and the path down
@@ -2743,6 +2825,10 @@ function renderUnityDiff(node, filePath, d, fullFile) {
   }
   const u = d.unity;
   const refs = { assetPaths: Object.assign({}, u.assetPaths), objectNames: u.objectNames || {} };
+  // Editable when the new side is the working tree (set by loadSmartDiff).
+  const edit = d.editable ? { path: filePath } : null;
+  const memo = unityViewMemo(filePath + '|' + (d.editable ? 'wt' : 'ro') + (fullFile ? '|full' : ''));
+  const editNote = edit ? `<span class="uedit-hint" title="Values you can change are underlined — click one to edit it. Edits write the working-tree file; Unity picks them up when it next has focus (an open scene asks to reload).">✎ editable</span>` : '';
   const noChange = `<div class="sdiff-note">No object in this asset changed — only formatting or bookkeeping (component and child order).</div>`;
   if (!u.groups.length && !u.tree) { node.innerHTML = head + noChange; return; }
   const chip = (n, label, cls) => n ? `<span class="sdu-chip ${cls}">${n} ${label}</span>` : '';
@@ -2751,15 +2837,18 @@ function renderUnityDiff(node, filePath, d, fullFile) {
   const filterHtml = `<input type="search" class="sdu-filter commit-search" placeholder="Filter objects, components, properties…" />`;
 
   if (!u.tree) {
-    node.innerHTML = head + `<div class="sdu-summary">${chips}${filterHtml}</div>` +
-      `<div class="sdu-groups">${unityGroupListHtml(u.groups, 25, refs)}</div>` + truncNote;
+    node.innerHTML = head + `<div class="sdu-summary">${chips}${editNote}${filterHtml}</div>` +
+      `<div class="sdu-groups">${unityGroupListHtml(u.groups, 25, refs, edit)}</div>` + truncNote;
     const filter = node.querySelector('.sdu-filter');
     filter.oninput = () => {
+      memo.filter = filter.value;
       const terms = filter.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
       node.querySelectorAll('.sdu-group').forEach(el => {
         el.style.display = terms.every(t => el.dataset.search.includes(t)) ? '' : 'none';
       });
     };
+    if (memo.filter) { filter.value = memo.filter; filter.oninput(); }
+    if (edit) unityWireGroupAllProps(node, u.groups, refs, edit, memo);
     unityResolveLate(node, u, refs);
     unityWireImagePreviews(node);
     return;
@@ -2783,7 +2872,8 @@ function renderUnityDiff(node, filePath, d, fullFile) {
     let p = parentOf.get(n.id), guard = 0;
     while (p && guard++ < 256) { below.set(p, (below.get(p) || 0) + 1); p = parentOf.get(p); }
   }
-  const open = new Set(below.keys());
+  const open = memo.open ? new Set([...memo.open].filter(id => byId.has(id))) : new Set(below.keys());
+  memo.open = open;
   const limits = new Map();
   const ancestors = (id) => {
     const out = [];
@@ -2800,6 +2890,7 @@ function renderUnityDiff(node, filePath, d, fullFile) {
       if (below.get(id)) firstChange(n.children);
     }
   })(tree.roots);
+  if (memo.selected && byId.has(memo.selected)) selected = memo.selected;
 
   let mode = fullFile ? 'whole' : _unityHierMode;
   if (tree.pruned) mode = 'changes';
@@ -2877,7 +2968,11 @@ function renderUnityDiff(node, filePath, d, fullFile) {
     const g = groupById.get(n.id);
     const path = ancestors(n.id).map(id => byId.get(id).name).join('/');
     let body;
-    if (g) body = `<div class="sdu-comps">${unityCompsHtml(g, refs)}</div>`;
+    const removed = n.status === 'removed';
+    const allBtn = edit && !removed
+      ? `<button class="mini-btn uall-btn${memo.all === n.id ? ' active' : ''}" type="button" data-uall="${n.id}" title="${memo.all === n.id ? 'Back to what changed' : 'Every component and property of this object, editable'}">${memo.all === n.id ? '◆ Changes only' : '☰ All properties'}</button>` : '';
+    if (edit && !removed && memo.all === n.id) body = unityAllPropsPlaceholder(filePath, n.id);
+    else if (g) body = `<div class="sdu-comps">${unityCompsHtml(g, refs, edit)}</div>`;
     else if (n.status) body = `<div class="sdu-insp-empty">This object ${n.status === 'modified' ? 'changed' : 'was ' + n.status}, but its details are past the first ${u.groups.length} objects listed.</div>`;
     else body = `<div class="sdu-insp-empty">Nothing changed on this object.</div>`;
     const nb = below.get(n.id);
@@ -2897,7 +2992,7 @@ function renderUnityDiff(node, filePath, d, fullFile) {
     }
     const status = n.status ? `<span class="sdu-chip ${n.status}">${n.status}</span>` : '<span class="sdu-chip">unchanged</span>';
     return `<div class="sdu-insp-head${n.prefab ? ' prefab' : ''}${n.inactive ? ' inactive' : ''}">${SDU_CUBE}<span class="sdu-name">${escapeHtml(n.name)}</span>` +
-        (n.prefab ? '<span class="sdu-kind">Prefab instance</span>' : '') + (n.inactive ? '<span class="sdu-kind">inactive</span>' : '') + status + `</div>` +
+        (n.prefab ? '<span class="sdu-kind">Prefab instance</span>' : '') + (n.inactive ? '<span class="sdu-kind">inactive</span>' : '') + status + allBtn + `</div>` +
       (path ? `<div class="sdu-insp-path">${escapeHtml(path)}</div>` : '') +
       (n.movedFrom ? `<div class="sdu-insp-moved">↪ Moved from <b>${escapeHtml(n.movedFrom)}</b></div>` : '') +
       (n.pending ? `<div class="sdu-insp-pending">⚠ A conflict on this object is still unresolved. It is previewed with <b>Ours</b> until you pick a side.</div>` : '') + body;
@@ -2910,7 +3005,7 @@ function renderUnityDiff(node, filePath, d, fullFile) {
     : `Every object in the ${noun}, the untouched ones greyed out`;
   node.innerHTML = head +
     `<div class="sdu-summary">${chips}` +
-      `<span class="sdu-modes">${modeBtn('changes', '◆ Changed only', 'Only the changed objects and the path down to them')}` +
+      editNote + `<span class="sdu-modes">${modeBtn('changes', '◆ Changed only', 'Only the changed objects and the path down to them')}` +
         modeBtn('whole', isScene ? '▤ Whole scene' : '▤ Whole prefab', wholeTitle, tree.pruned) + `</span>` +
       filterHtml + `</div>` +
     `<div class="sdu-hwrap"><div class="sdu-split">` +
@@ -2921,13 +3016,18 @@ function renderUnityDiff(node, filePath, d, fullFile) {
       ? `<div class="sdiff-note sdu-pending-other">⚠ Still unresolved outside the hierarchy (previewed with Ours): ${tree.pendingOther.map(escapeHtml).join(', ')}</div>` : '') +
     (others.length
       ? `<details class="sdu-others" open><summary>${isScene ? 'Scene settings &amp; objects outside the hierarchy' : 'Objects outside the hierarchy'} (${others.length})</summary>` +
-          `<div class="sdu-groups">${unityGroupListHtml(others, 3, refs)}</div></details>`
+          `<div class="sdu-groups">${unityGroupListHtml(others, 3, refs, edit)}</div></details>`
       : '');
 
   const hier = node.querySelector('.sdu-hier');
   const insp = node.querySelector('.sdu-insp');
   const drawHier = () => { hier.innerHTML = hierHtml(); };
-  const drawInsp = () => { insp.innerHTML = inspectorHtml(); insp.scrollTop = 0; };
+  const drawInsp = () => {
+    insp.innerHTML = inspectorHtml();
+    insp.scrollTop = 0;
+    const ph = insp.querySelector('.uall-host');
+    if (ph && typeof unityLoadAllProps === 'function') unityLoadAllProps(ph);
+  };
   const scrollToSelected = () => {
     const row = hier.querySelector('.sdu-row.sel');
     if (!row) return;
@@ -2937,7 +3037,8 @@ function renderUnityDiff(node, filePath, d, fullFile) {
     }
   };
   const select = (id, reveal) => {
-    selected = id;
+    selected = memo.selected = id;
+    if (memo.all !== id) memo.all = null;
     if (reveal) {
       for (const a of ancestors(id)) open.add(a);
       // A row past the per-parent cap would stay hidden; raise the cap far enough.
@@ -2999,7 +3100,11 @@ function renderUnityDiff(node, filePath, d, fullFile) {
   insp.onclick = (e) => {
     const go = e.target.closest('[data-goto]');
     if (go) select(go.dataset.goto, true);
+    const all = e.target.closest('[data-uall]');
+    if (all) { memo.all = memo.all === all.dataset.uall ? null : all.dataset.uall; drawInsp(); }
   };
+  insp.onscroll = () => { memo.inspScroll = insp.scrollTop; };
+  hier.onscroll = () => { memo.hierScroll = hier.scrollTop; };
   node.querySelectorAll('[data-hmode]').forEach(btn => {
     btn.onclick = () => {
       if (btn.disabled || mode === btn.dataset.hmode) return;
@@ -3010,6 +3115,7 @@ function renderUnityDiff(node, filePath, d, fullFile) {
   });
   const filter = node.querySelector('.sdu-filter');
   filter.oninput = () => {
+    memo.filter = filter.value;
     terms = filter.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
     matchPath = null;
     if (terms.length) {
@@ -3029,9 +3135,12 @@ function renderUnityDiff(node, filePath, d, fullFile) {
     scrollToSelected();
   };
 
-  drawHier();
+  // A redraw of the same file (the watcher, after an edit) comes back where it was.
+  if (edit && others.length) unityWireGroupAllProps(node, others, refs, edit, memo);
+  const back = { hier: memo.hierScroll, insp: memo.inspScroll };
+  if (memo.filter) { filter.value = memo.filter; filter.oninput(); } else drawHier();
   drawInsp();
-  scrollToSelected();
+  if (back.hier || back.insp) { hier.scrollTop = back.hier; insp.scrollTop = back.insp; } else scrollToSelected();
   unityResolveLate(node, u, refs, () => searchCache.clear());
   unityWireImagePreviews(node);
 }

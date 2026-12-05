@@ -92,6 +92,9 @@ function parseTextureImport(text) {
     textureType: num('textureType'), spriteMode: num('spriteMode'), npotScale: num('nPOTScale'),
     mipmaps: num('mipmaps.enableMipMap'), sRGB: num('mipmaps.sRGBTexture'), readable: num('isReadable'),
     filterMode: num('textureSettings.filterMode'), alphaIsTransparency: num('alphaIsTransparency'),
+    // Only the editor reads these; the diff panel never compared them.
+    wrapU: num('textureSettings.wrapU'), wrapV: num('textureSettings.wrapV'), aniso: num('textureSettings.aniso'),
+    pixelsPerUnit: num('spritePixelsToUnits'),
     default: def,
     platforms: all.filter(p => p.target !== 'DefaultTexturePlatform'),
   };
@@ -134,4 +137,117 @@ function diffTextureImport(a, b) {
   return out;
 }
 
-module.exports = { parseTextureImport, diffTextureImport };
+// ---------- Editing ----------
+// The editor speaks in fields, not YAML paths, so one change means the same thing in every
+// selected texture whatever its .meta's version: `{ field, value, platform? }`.
+const FIELD_PATH = {
+  textureType: ['textureType'], spriteMode: ['spriteMode'], pixelsPerUnit: ['spritePixelsToUnits'],
+  npotScale: ['nPOTScale'], sRGB: ['mipmaps.sRGBTexture'], alphaIsTransparency: ['alphaIsTransparency'],
+  readable: ['isReadable'], mipmaps: ['mipmaps.enableMipMap'], filterMode: ['textureSettings.filterMode'],
+  aniso: ['textureSettings.aniso'],
+  // Unity's Wrap Mode sets U and V; W only matters for 3D textures and is left alone.
+  wrapMode: ['textureSettings.wrapU', 'textureSettings.wrapV'],
+};
+const PLATFORM_FIELD = {
+  maxTextureSize: 'maxTextureSize', format: 'textureFormat', compression: 'textureCompression',
+  crunched: 'crunchedCompression', quality: 'compressionQuality', overridden: 'overridden',
+};
+// The Default entry's values that older Unity reads from the top level, kept in step as Unity
+// itself does (a pre-5.5 .meta has only those).
+const DEFAULT_MIRROR = { maxTextureSize: 'maxTextureSize', quality: 'compressionQuality' };
+
+const lineIndent = (l) => l.length - l.trimStart().length;
+
+// `.meta` text + changes → { text, error } with every change applied, or the first reason it
+// could not be. Turning a platform override on where the file has no entry for that platform
+// adds one, copied from the Default entry (as Unity does when the tab is first ticked).
+function applyTextureChanges(text, changes) {
+  const { setUnityValues, locateDoc } = require('./unity-edit');
+  let src = String(text);
+  const eol = /\r\n/.test(src) ? '\r\n' : '\n';
+  const read = () => {
+    const lines = src.split('\n').map(l => l.replace(/\r$/, ''));
+    return { lines, ...locateDoc(lines, { start: -1, end: lines.length }, false) };
+  };
+  let doc = read();
+  if (!doc.props.has('TextureImporter.textureType') && !doc.locs.has('TextureImporter')) return { error: 'This .meta holds no texture import settings' };
+  const platformIndex = (target) => {
+    for (let i = 0; doc.props.has(`TextureImporter.platformSettings[${i}].buildTarget`); i++) {
+      if (doc.props.get(`TextureImporter.platformSettings[${i}].buildTarget`) === target) return i;
+    }
+    return -1;
+  };
+  // Copy the Default entry for `target`, inserted after the last platform entry.
+  const addPlatform = (target) => {
+    const def = platformIndex('DefaultTexturePlatform');
+    if (def < 0) return false;
+    const { lines } = doc;
+    const itemStart = (i) => {
+      let l = doc.locs.get(`TextureImporter.platformSettings[${i}].buildTarget`).line;
+      while (l > 0 && !/^\s*- /.test(lines[l])) l--;
+      return l;
+    };
+    // An item's fields are indented past its `- `; the next item or key is not.
+    const itemEnd = (start) => {
+      const ind = lineIndent(lines[start]);
+      let l = start + 1;
+      while (l < lines.length && (!lines[l].trim() || lineIndent(lines[l]) > ind)) l++;
+      while (l > start + 1 && !lines[l - 1].trim()) l--;   // trailing blank lines are not the item's
+      return l;   // exclusive
+    };
+    let last = 0;
+    while (doc.props.has(`TextureImporter.platformSettings[${last + 1}].buildTarget`)) last++;
+    const ds = itemStart(def), de = itemEnd(ds);
+    const copy = lines.slice(ds, de).map(l => l
+      .replace(/^(\s*(?:- )?buildTarget: )DefaultTexturePlatform\s*$/, `$1${target}`)
+      .replace(/^(\s*(?:- )?overridden: )\d+\s*$/, '$11'));
+    lines.splice(itemEnd(itemStart(last)), 0, ...copy);
+    src = lines.join(eol);
+    doc = read();
+    return true;
+  };
+
+  const edits = [];
+  const isNum = (v) => v !== '' && v != null && /^-?\d+(\.\d+)?$/.test(String(v));
+  for (const c of changes) {
+    if (!isNum(c.value)) return { error: `${c.field}: "${c.value}" is not a number` };
+    if (FIELD_PATH[c.field]) {
+      for (const p of FIELD_PATH[c.field]) {
+        if (doc.locs.has('TextureImporter.' + p)) edits.push({ doc: null, prop: 'TextureImporter.' + p, value: String(c.value) });
+      }
+      // A Sprite with sprite mode None draws nothing; Unity's inspector picks Single.
+      if (c.field === 'textureType' && Number(c.value) === 8 && doc.props.get('TextureImporter.spriteMode') === '0' &&
+          !changes.some(x => x.field === 'spriteMode')) {
+        edits.push({ doc: null, prop: 'TextureImporter.spriteMode', value: '1' });
+      }
+      continue;
+    }
+    const pf = PLATFORM_FIELD[c.field];
+    if (!pf) return { error: `Unknown setting: ${c.field}` };
+    const target = c.platform || 'DefaultTexturePlatform';
+    let i = platformIndex(target);
+    if (i < 0 && target !== 'DefaultTexturePlatform') {
+      if (!(c.field === 'overridden' && Number(c.value) === 1) && !changes.some(x => x.platform === target && x.field === 'overridden' && Number(x.value) === 1)) {
+        continue;   // a setting of an override that does not exist and is not being switched on
+      }
+      if (!addPlatform(target)) return { error: 'This .meta has no Default platform entry to copy an override from' };
+      // Positions moved: anything already planned is re-located by key, which is unchanged.
+      i = platformIndex(target);
+    }
+    if (i >= 0) edits.push({ doc: null, prop: `TextureImporter.platformSettings[${i}].${pf}`, value: String(c.value) });
+    if (target === 'DefaultTexturePlatform' && DEFAULT_MIRROR[c.field] && doc.locs.has('TextureImporter.' + DEFAULT_MIRROR[c.field])) {
+      edits.push({ doc: null, prop: 'TextureImporter.' + DEFAULT_MIRROR[c.field], value: String(c.value) });
+    }
+    if (i < 0 && !(target === 'DefaultTexturePlatform' && DEFAULT_MIRROR[c.field])) {
+      return { error: `This .meta is too old to hold "${c.field}" — open it in Unity once to upgrade it` };
+    }
+  }
+  // Only keys that exist are written: a field this Unity version does not serialize is skipped.
+  const usable = edits.filter(e => doc.locs.has(e.prop));
+  const r = setUnityValues(src, usable);
+  const bad = r.results.find(x => !x.ok);
+  if (bad) return { error: bad.error };
+  return { text: r.text, written: usable.length };
+}
+
+module.exports = { parseTextureImport, diffTextureImport, applyTextureChanges, FORMAT, PLATFORM, TEXTURE_TYPE };
