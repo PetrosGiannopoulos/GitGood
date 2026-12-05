@@ -54,7 +54,8 @@ const api = {
   // Partial staging — apply a synthetic patch of only the selected hunks/lines
   applyPatch: (opts) => ipcRenderer.invoke('repo:applyPatch', opts),
   intentToAdd: (files) => ipcRenderer.invoke('repo:intentToAdd', files),
-  stageAll: () => ipcRenderer.invoke('repo:stageAll'),
+  // `paths`: the Changes list's paths, so a large Stage All can show progress (optional).
+  stageAll: (paths) => ipcRenderer.invoke('repo:stageAll', paths),
   unstage: (files) => ipcRenderer.invoke('repo:unstage', files),
   unstageAll: () => ipcRenderer.invoke('repo:unstageAll'),
   discard: (files) => ipcRenderer.invoke('repo:discard', files),
@@ -229,6 +230,8 @@ const api = {
 
   // Safe checkout (detects dirty tree)
   checkoutSafe: (opts) => ipcRenderer.invoke('repo:checkoutSafe', opts),
+  // `checkout -b <localName> <remoteBranch>`, with progress like any checkout
+  checkoutTracking: (opts) => ipcRenderer.invoke('repo:checkoutTracking', opts),
 
   // Conflict resolution
   conflictState: () => ipcRenderer.invoke('repo:conflictState'),

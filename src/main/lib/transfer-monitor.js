@@ -14,8 +14,8 @@ const EMIT_MS = 1000;               // at least this often, so the elapsed time 
 const MAX_PLAN_BLOBS = 300000;      // pointer candidates worth reading
 const MAX_STAT_PER_TICK = 2000;     // LFS objects looked for in the store per tick
 
-// kind: push | pull | fetch | lfs-push | lfs-pull | lfs-fetch
-// opts: { cwd, kind, rev, remote, all, emit(snapshot + { text, title }) }
+// kind: push | pull | fetch | lfs-push | lfs-pull | lfs-fetch | checkout
+// opts: { cwd, kind, rev, remote, all, target (checkout), emit(snapshot + { text, title }) }
 // Returns { onStderr(chunk), env (null or { GIT_LFS_PROGRESS }), begin(), stop() }.
 function createTransferMonitor(opts) {
   const { cwd, kind, emit } = opts;
@@ -137,10 +137,32 @@ function createTransferMonitor(opts) {
     pullPlanned = true;
     const base = (await text(['merge-base', headBefore, target])).split('\n')[0];
     if (!base) return;
+    await planChanged(base, target);
+  }
+
+  // The LFS files that moving the work tree from `base` to `target` writes.
+  async function planChanged(base, target) {
     const raw = (await run(['diff-tree', '-r', '--raw', '-z', '--no-renames', base, target])).toString('utf8');
     const blobs = [...new Set(tp.parseRawDiffBlobs(raw))];
     const small = blobs.length ? (await sizesOf(blobs.join('\n') + '\n')).small : [];
     await planDownloads(await pointersIn(small));
+  }
+
+  // ---- checkout: the commit it is going to, read before it starts (HEAD moves after)
+
+  let checkoutTarget = '';
+  async function resolveCheckout() {
+    const name = String(opts.target || '');
+    if (!name || name.startsWith('-')) return;
+    headBefore = (await text(['rev-parse', '--verify', '--quiet', 'HEAD'])).split('\n')[0];
+    checkoutTarget = (await text(['rev-parse', '--verify', '--quiet', name + '^{commit}'])).split('\n')[0];
+    if (!checkoutTarget) {
+      // `git checkout foo` with only origin/foo creates foo from it; so does this guess, and
+      // only when exactly one remote has that branch — as git requires.
+      const tips = new Set((await text(['for-each-ref', '--format=%(objectname)', `refs/remotes/*/${name}`]))
+        .split('\n').filter(Boolean));
+      if (tips.size === 1) checkoutTarget = [...tips][0];
+    }
   }
 
   // lfs pull / lfs fetch: every LFS file of the current commit that is not here yet.
@@ -243,16 +265,20 @@ function createTransferMonitor(opts) {
       if (kind === 'pull') {
         [headBefore, fetchHeadPath] = (await text(['rev-parse', 'HEAD', '--git-path', 'FETCH_HEAD'])).split('\n');
         fetchHeadPath = headBefore && fetchHeadPath ? path.resolve(cwd, fetchHeadPath) : '';
+      } else if (kind === 'checkout') {
+        await resolveCheckout();
       }
       timer = setInterval(tick, TICK_MS);
       (async () => {
         await readConfig();
         // Files git-lfs was told not to download are not coming; then there is no total.
+        const smudges = kind === 'pull' || kind === 'checkout';
         const partialDownloads = process.env.GIT_LFS_SKIP_SMUDGE === '1' || configHas(/^lfs\.fetch(include|exclude)$/)
-          || (kind === 'pull' && (!configHas(/^filter\.lfs\./) || configHas(/^filter\.lfs\./, /--skip/)));
+          || (smudges && (!configHas(/^filter\.lfs\./) || configHas(/^filter\.lfs\./, /--skip/)));
         if (!pushing && (partialDownloads || isPartialClone())) pullPlanned = true;
         else if (pushing) await planPush();
         else if (kind === 'lfs-pull' || kind === 'lfs-fetch') await planCheckedOut();
+        else if (kind === 'checkout' && headBefore && checkoutTarget) await planChanged(headBefore, checkoutTarget);
       })().catch(() => {});
     },
 

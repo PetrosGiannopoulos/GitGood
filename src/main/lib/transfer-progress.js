@@ -155,9 +155,12 @@ function createPhase(name) {
 //   push:            lfs upload, then pack
 //   pull/fetch:      pack (no total size exists), then — pull only — lfs download
 //   lfs-push/pull:   lfs alone
+//   checkout:        files written ("Updating files"), with the LFS downloads git-lfs
+//                    delayed running beside them; "Filtering content" waits for the last
 function createTransfer(kind, startedAt) {
   const lfs = createPhase('lfs');
   const pack = createPhase('pack');
+  const files = createPhase('files');
   const pushing = kind === 'push' || kind === 'lfs-push';
   let stage = '';             // what to call the current moment, for the bar's label
   let stagePct = null;        // git's own percentage for it
@@ -167,7 +170,7 @@ function createTransfer(kind, startedAt) {
   let upBytes = 0, upFiles = 0;
 
   const t = {
-    lfs, pack,
+    lfs, pack, files,
 
     // What will be moved. Any part may be absent (unknown).
     setPlan(plan) {
@@ -195,6 +198,14 @@ function createTransfer(kind, startedAt) {
         pack.sample(now);
       } else if (p.stage === 'filtering' && p.done >= p.total) {
         lfs.finished = true;
+      } else if (p.stage === 'updating') {
+        // A count, not bytes: git says nothing about sizes while it writes the tree.
+        if (p.done < files.files) files.restart();
+        files.files = p.done;
+        files.totalFiles = p.total;
+        files.known = true;
+        if (p.done >= p.total) files.finished = true;
+        files.sample(now);
       }
     },
 
@@ -229,14 +240,27 @@ function createTransfer(kind, startedAt) {
       const lfsActive = !lfs.finished && lfs.known && lfs.totalFiles > 0;
       // LFS goes before the pack on the way out and after it on the way in.
       const receiving = !pushing && pack.known && !pack.finished;
-      const phase = lfsActive && !receiving ? lfs : pack;
+      let phase = lfsActive && !receiving ? lfs : pack;
 
       // Time left, phase by phase. A phase not started yet borrows the other one's speed —
       // same connection — which only makes sense while both count bytes.
       let eta = null, partial = false;
       const lr = lfs.rate(), pr = pack.rate();
       const both = lfs.totalBytes > 0 && pack.totalBytes > 0;
-      if (phase === lfs) {
+      if (kind === 'checkout') {
+        // The two run side by side, so the operation ends with the slower of them. Until a
+        // download has been measured the files' time is all there is, and it says so.
+        const fr = files.rate();
+        const filesEta = files.known && !files.finished && fr ? files.left() / fr : null;
+        if (lfsActive) {
+          phase = files.known && !files.finished && !lfs.bytes ? files : lfs;
+          if (lr) eta = Math.max(lfs.left() / lr, filesEta || 0);
+          else if (filesEta != null) { eta = filesEta; partial = true; }
+        } else {
+          phase = files;
+          eta = filesEta;
+        }
+      } else if (phase === lfs) {
         if (lr) eta = lfs.left() / lr;
         if (eta != null && pushing && pack.known && !pack.finished) {
           if (pr || both) eta += pack.left() / (pr || lr); else partial = true;
@@ -266,7 +290,7 @@ function createTransfer(kind, startedAt) {
       const rate = phase.totalBytes > 0 ? phase.rate() * 1000 : 0;
       return {
         stage, pct, elapsedMs, etaMs: shownEta, partial,
-        unit: phase === lfs ? 'files' : 'objects',
+        unit: phase === pack ? 'objects' : 'files',
         files: phase.files, totalFiles: phase.totalFiles,
         bytes: phase.bytes, totalBytes: phase.totalBytes,
         bytesPerSec: rate,
@@ -311,7 +335,7 @@ function describeTransfer(s) {
   }
   parts.push(`${formatDuration(s.elapsedMs)} elapsed`);
   if (s.bytesPerSec > 0) tip.push(`${formatBytes(s.bytesPerSec)}/s`);
-  if (s.etaMs != null) tip.push('Estimated from what is left to transfer and the speed so far.');
+  if (s.etaMs != null) tip.push(`Estimated from what is left to ${s.what || 'transfer'} and the speed so far.`);
   if (s.partial) tip.push('* This step only — how much comes after it is not known yet.');
   return { text: parts.join(' · '), title: [parts.join(' · '), ...tip].join('\n') };
 }

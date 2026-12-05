@@ -3351,6 +3351,16 @@ wireGraphTab();
   };
 
   gs.onOpProgress((p) => {
+    // A large stage: its own operation's bar, label untouched (it is a stepped operation).
+    if (p.local) {
+      if (p.done || p.active === false) opProgress.streamOver(true);
+      else {
+        opProgress.setTransfer(p.transfer || null, true);
+        if (typeof p.progress === 'number' && p.progress > 0) opProgress.setPercent(p.progress, '', true);
+        else opProgress.indeterminate('', true);
+      }
+      return;
+    }
     if (p.done || p.active === false) {
       // The withLoading wrapper around the operation will call end(); but if a
       // transfer finished without that wrapper, make sure we settle the bar.
@@ -3364,7 +3374,8 @@ wireGraphTab();
     const method = (p.method || '').toString();
     const stageRaw = (p.stage || '').toString().toLowerCase();
     const stage = STAGE_LABELS[stageRaw] || (p.stage || '');
-    const label = [method, stage].filter(Boolean).join(' · ') || 'Working';
+    // keepLabel (checkout): the caller's "Checking out main" says more than git's stage does.
+    const label = p.keepLabel ? '' : ([method, stage].filter(Boolean).join(' · ') || 'Working');
 
     if (p.transfer) opProgress.setTransfer(p.transfer);
 

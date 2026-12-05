@@ -132,3 +132,40 @@ test('durations and estimates are not more precise than they deserve', () => {
   assert.equal(T.formatEta(6200), '~7s left');
   assert.equal(T.formatEta(131000), '~2m 15s left');
 });
+
+test('checkout: time left from "Updating files", and the files are the unit, not objects', () => {
+  const t = T.createTransfer('checkout', 0);
+  assert.equal(t.snapshot(1000).etaMs, null);                 // git's meter waits two seconds
+  t.onGitLine('Updating files:  10% (100/1000)', 2000);
+  t.onGitLine('Updating files:  30% (300/1000)', 4000);
+  const s = t.snapshot(4000);
+  assert.equal(s.pct, 30);
+  assert.equal(s.unit, 'files');
+  assert.ok(Math.abs(s.etaMs - 7000) < 1, String(s.etaMs));           // 700 left at 100 per second
+  assert.match(T.describeTransfer(s).text, /^~7s left · 300\/1000 files/);
+  t.onGitLine('Updating files: 100% (1000/1000), done.', 6000);
+  assert.equal(t.snapshot(6000).etaMs, null);
+});
+
+test('checkout with LFS: partial until a download is measured, then the slower of the two', () => {
+  const t = T.createTransfer('checkout', 0);
+  t.setPlan({ lfs: { files: 2, bytes: 100e6 } });
+  t.onGitLine('Updating files:  10% (100/1000)', 2000);
+  t.onGitLine('Updating files:  50% (500/1000)', 4000);
+  const before = t.snapshot(4000);
+  assert.equal(before.partial, true);                       // the assets are not in it yet
+  assert.equal(before.unit, 'files');
+  t.onLfsState(0, 10e6, 4000);
+  t.onLfsState(0, 30e6, 6000);                              // 10 MB/s, 70 MB to go: 7 s
+  const after = t.snapshot(6000);
+  assert.equal(after.partial, false);
+  assert.ok(after.etaMs > 6900 && after.etaMs < 7100, String(after.etaMs));   // + LFS per-file cost
+  assert.equal(after.totalBytes, 100e6);                    // the bar now follows the download
+});
+
+test('checkout errors: the progress meter is not part of the message', () => {
+  // main.js strips lines parseProgressLine recognises; the reason itself must not be one.
+  assert.ok(T.parseProgressLine('Updating files: 100% (3/3), done.'));
+  assert.equal(T.parseProgressLine("error: Your local changes to the following files would be overwritten by checkout:"), null);
+  assert.equal(T.parseProgressLine('fatal: Unable to create \'C:/r/.git/index.lock\': File exists.'), null);
+});

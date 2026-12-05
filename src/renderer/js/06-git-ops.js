@@ -453,7 +453,7 @@ async function returnToBranch() {
 async function checkoutRemoteBranch(remoteBranch, localName) {
   const hasChanges = state.status && (state.status.files || []).length > 0;
   if (!hasChanges) {
-    const r = await withLoading('Checking out ' + localName, () => gs.rawCommand(['checkout', '-b', localName, remoteBranch]));
+    const r = await withLoading('Checking out ' + localName, () => gs.checkoutTracking({ localName, remoteBranch }));
     if (!handleResult(r, `Checked out ${localName}`)) return;
     await refreshAll();
     await maybeOfferAutoStashRestore(localName);
@@ -542,7 +542,7 @@ async function promptCheckoutWithDirty(targetBranch, remoteSetup) {
         const cr = await gs.rawCommand(['clean', '-fd']);
         if (!cr.ok) { showToast('Clean failed: ' + cr.error, 'error', 6000); return; }
       }
-      const r = await withLoading('Checking out ' + remoteSetup.localName, () => gs.rawCommand(['checkout', '-b', remoteSetup.localName, remoteSetup.remoteBranch]));
+      const r = await withLoading('Checking out ' + remoteSetup.localName, () => gs.checkoutTracking(remoteSetup));
       if (!handleResult(r, `Checked out ${remoteSetup.localName}`)) return;
       await refreshAll();
       if (mode === 'stash') showToast('Stashed and switched', 'success');
@@ -1412,7 +1412,9 @@ $('#commit-summary').addEventListener('keydown', (e) => {
 });
 
 $('#stage-all-btn').onclick = () => runIndexOp({
-  label: 'Staging all', command: 'git add .', key: 'stageAll', run: () => gs.stageAll()
+  label: 'Staging all', command: 'git add .', key: 'stageAll',
+  // The list only sizes the work (progress on a large add); main still runs `git add .`.
+  run: () => gs.stageAll((state.unstagedFiles || []).map(f => f.path))
 });
 
 $('#unstage-all-btn').onclick = () => runIndexOp({

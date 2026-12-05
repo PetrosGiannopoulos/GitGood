@@ -20,6 +20,8 @@ const { trimDiffForPrompt, buildCommitSuggestPrompt, parseCommitSuggestion } = r
 const { lastPushFromReflog, recentPushedBranches, parseMergeTargets, mergedIntoTarget } = require('./lib/recent-pushes');
 const ce = require('./lib/change-export');
 const { createTransferMonitor } = require('./lib/transfer-monitor');
+const { parseProgressLine, describeTransfer } = require('./lib/transfer-progress');
+const stageProgress = require('./lib/stage-progress');
 const { parseUnmergedPaths } = require('./lib/unmerged');
 const { operationInProgress, rebaseInProgress, resolveGitDir, commonGitDir, externalGitWatches } = require('./lib/git-dir');
 const { planRebase, lastDoneHash, dropSkipped, rebaseEditorScript, MESSAGES_FILE } = require('./lib/rebase-messages');
@@ -271,12 +273,26 @@ const TRANSFER_UNSAFE = {
 // lib/transfer-monitor.js). `run` gets a git instance bound to the current repository and
 // must pass --progress itself, since simple-git's own progress plugin is not used: it
 // reports object counts only, drops the sizes, and knows nothing of LFS.
+// A git error with the progress meter's lines taken out ("Updating files:  40% (…)" repeated
+// up to the failure). Anything that is not a meter line stays, in order.
+function withoutProgressLines(error) {
+  const text = Buffer.isBuffer(error) ? error.toString('utf8') : String((error && error.message) || error);
+  const lines = text.split(/\r\n|\r|\n/);
+  const kept = lines.filter(l => !parseProgressLine(l.trim()));
+  // Nothing to take out, or nothing but the meter: leave the error exactly as it was.
+  if (kept.length === lines.length || !kept.join('').trim()) return error;
+  return Buffer.from(kept.join('\n').trim());
+}
+
+// opts.keepLabel: the bar keeps the caller's label ("Checking out main") and only gains the
+// percentage and time left, instead of being renamed after git's stage.
 async function runTransfer(method, kind, opts, run) {
   const cwd = currentRepoPath;
+  const keepLabel = !!(opts && opts.keepLabel);
   const monitor = createTransferMonitor({
     cwd, kind, ...opts,
     emit: s => emitOpProgress({
-      method, stage: s.stage, progress: s.pct == null ? undefined : s.pct, active: true,
+      method, stage: s.stage, progress: s.pct == null ? undefined : s.pct, active: true, keepLabel,
       transfer: { text: s.text, title: s.title }
     })
   });
@@ -284,9 +300,11 @@ async function runTransfer(method, kind, opts, run) {
     baseDir: cwd, config: SG_CONFIG, unsafe: TRANSFER_UNSAFE,
     // simple-git only sees a failure when git exits non-zero *and* wrote to stderr, so one
     // explained on stdout (a conflicted pull, a hook that refuses quietly) reads as success.
-    errors: (error, r) => error || (r.exitCode
-      ? new Error(Buffer.concat(r.stdOut).toString('utf8').trim() || `git exited with code ${r.exitCode}`)
-      : undefined)
+    // --progress puts git's meter into stderr too; it is no part of the reason for a failure.
+    errors: (error, r) => error ? withoutProgressLines(error)
+      : (r.exitCode
+        ? new Error(Buffer.concat(r.stdOut).toString('utf8').trim() || `git exited with code ${r.exitCode}`)
+        : undefined)
   });
   g.outputHandler((_cmd, _stdout, stderr) => stderr.on('data', monitor.onStderr));
   // Config passed through the environment is vetted key by key; leave that case inherited
@@ -1118,15 +1136,102 @@ ipcMain.handle('repo:diffStaged', wrap(async (_, filePath, opts) => {
   return await g.diff([...wsArgs(opts), '--cached', '--', filePath]);
 }));
 
+// Stage `paths` with progress and time left on the bar (pure half: lib/stage-progress.js).
+// `git add` prints no progress, so a large add runs in pieces sized by work, and inside a
+// piece the bytes git-lfs's clean filter has copied into <lfs>/tmp are counted. A quick add —
+// most of them — runs exactly as before: one `git add` per command line, no estimate.
+// `runPiece(paths)` stages one piece; several pieces must equal one call (forEachPathChunk's
+// rule). `onlyIfLarge`: a quick add is left to the caller, which has a better way to do it.
+// Returns whether it ran in pieces.
+async function addWithProgress(paths, runPiece, opts) {
+  const cwd = currentRepoPath;
+  const startedAt = Date.now();
+  const items = await statForStaging(cwd, paths);
+  if (stageProgress.isSmallAdd(items)) {
+    if (!(opts && opts.onlyIfLarge)) await forEachPathChunk(paths, runPiece);
+    return false;
+  }
+  const est = stageProgress.createStageProgress(items.length, items.reduce((n, i) => n + i.size, 0), startedAt);
+  const tmpDir = path.join(commonGitDir(cwd), 'lfs', 'tmp');
+  let piece = 0, pieceAt = startedAt, seen = new Map(), polling = false;
+  const emit = () => {
+    const s = est.snapshot(Date.now());
+    // `local`: the bar's local operation (the stage) owns this, not a push running meanwhile.
+    emitOpProgress({ local: true, progress: s.pct || undefined, active: true, transfer: describeTransfer(s) });
+  };
+  const poll = async () => {
+    if (polling) return;
+    polling = true;
+    const mine = piece;
+    try {
+      const names = await fs.promises.readdir(tmpDir).catch(() => []);
+      const entries = [];
+      for (const name of names.slice(0, 500)) {
+        try {
+          const st = await fs.promises.stat(path.join(tmpDir, name));
+          if (st.isFile()) entries.push({ name, size: st.size, mtimeMs: st.mtimeMs });
+        } catch (e) { /* moved into the store meanwhile */ }
+      }
+      if (mine === piece) est.inPiece(stageProgress.lfsTmpBytes(seen, entries, pieceAt), Date.now());
+      emit();
+    } finally { polling = false; }
+  };
+  const timer = setInterval(() => { poll().catch(() => {}); }, 500);
+  try {
+    emit();
+    for (let from = 0; from < items.length;) {
+      const next = stageProgress.nextChunk(items, from, est.chunkBudget());
+      piece++;
+      pieceAt = Date.now();
+      seen = new Map();
+      est.startPiece(next.bytes);
+      await runPiece(items.slice(from, next.end).map(i => i.path));
+      est.finishPiece(next.files, next.bytes, Date.now());
+      emit();
+      from = next.end;
+    }
+  } finally {
+    clearInterval(timer);
+    emitOpProgress({ local: true, active: false, done: true });
+  }
+  return true;
+}
+
+// [{ path, size }] in the order given; a deleted file or a folder weighs nothing but its
+// per-file cost. Stat'ed a few dozen at a time — a Unity reimport hands us tens of thousands.
+async function statForStaging(cwd, paths) {
+  const out = paths.map(p => ({ path: p, size: 0 }));
+  for (let i = 0; i < out.length; i += 64) {
+    await Promise.all(out.slice(i, i + 64).map(async (it) => {
+      try {
+        const st = await fs.promises.stat(path.join(cwd, it.path));
+        if (st.isFile()) it.size = st.size;
+      } catch (e) { /* deleted: staging it is a removal */ }
+    }));
+  }
+  return out;
+}
+
 ipcMain.handle('repo:stage', wrap(async (_, files) => {
   const g = ensureGit();
   const fileList = Array.isArray(files) ? files : [files];
-  await forEachPathChunk(fileList, chunk => g.add(chunk));
+  await addWithProgress(fileList, chunk => g.add(chunk));
   return true;
 }));
 
-ipcMain.handle('repo:stageAll', wrap(async () => {
+// `paths` is what the Changes list showed — only a guide to how much there is to do. The
+// answer is still `git add .`: a large add runs those paths in pieces for its progress, then
+// `git add .` picks up whatever changed since that list was drawn (by then a stat pass). A
+// piece that fails — a file deleted since, "did not match any files" — is not an error of
+// Stage All's; it ends the pieces and `git add .` does the rest, or reports what is wrong.
+ipcMain.handle('repo:stageAll', wrap(async (_, paths) => {
   const g = ensureGit();
+  const list = Array.isArray(paths) ? paths.filter(p => typeof p === 'string' && p) : [];
+  if (list.length) {
+    try {
+      await addWithProgress(list, chunk => g.raw(['add', '-A', '--', ...chunk]), { onlyIfLarge: true });
+    } catch (e) { /* the add below is the authority */ }
+  }
   await g.add('.');
   return true;
 }));
@@ -1356,9 +1461,26 @@ ipcMain.handle('repo:fetch', wrap(async () => {
   return await runTransfer('fetch', 'fetch', {}, pg => pg.raw(['fetch', '--all', '--prune', '--tags', '--progress']));
 }));
 
+// `git checkout <args>` with its progress and time left on the bar: git's "Updating files"
+// count, plus the LFS files it smudges, measured as they land in the store (see
+// lib/transfer-monitor.js, kind 'checkout'). `target` is the commit-ish being checked out.
+// git only starts its meter after two seconds, so a quick checkout looks as it always did.
+function checkoutWithProgress(args, target) {
+  ensureGit();
+  return runTransfer('Checkout', 'checkout', { target, keepLabel: true },
+    pg => pg.raw(['checkout', '--progress', ...args]));
+}
+
 ipcMain.handle('repo:checkout', wrap(async (_, branch) => {
-  const g = ensureGit();
-  await g.checkout(branch);
+  await checkoutWithProgress([branch], branch);
+  return true;
+}));
+
+// A local branch created from a remote one and checked out (`checkout -b <local> <remote>`).
+ipcMain.handle('repo:checkoutTracking', wrap(async (_, { localName, remoteBranch }) => {
+  if (!localName || !remoteBranch) throw new Error('Branch required');
+  if (String(localName).startsWith('-') || String(remoteBranch).startsWith('-')) throw new Error('Invalid branch name');
+  await checkoutWithProgress(['-b', localName, remoteBranch], remoteBranch);
   return true;
 }));
 
@@ -2658,7 +2780,7 @@ ipcMain.handle('repo:checkoutSafe', wrap(async (_, { branch, autoStashAll, disca
   if (discardAll) {
     await g.raw(['reset', '--hard', 'HEAD']);
     await g.raw(['clean', '-fd']);
-    await g.checkout(branch);
+    await checkoutWithProgress([branch], branch);
     return { switched: true, autoStashed: false };
   }
 
@@ -2694,14 +2816,14 @@ ipcMain.handle('repo:checkoutSafe', wrap(async (_, { branch, autoStashAll, disca
       } catch (e) { /* non-fatal: proceed to stash anyway */ }
       await g.stash(['push', '-u', '-m', stashMsg]);
     }
-    await g.checkout(branch);
+    await checkoutWithProgress([branch], branch);
     return { switched: true, autoStashed: true };
   }
 
   // Otherwise: try the checkout. If it fails for dirty-tree reasons, report
   // structured info so the renderer can prompt.
   try {
-    await g.checkout(branch);
+    await checkoutWithProgress([branch], branch);
     return { switched: true, autoStashed: false };
   } catch (err) {
     const msg = err.message || String(err);

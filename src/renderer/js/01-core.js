@@ -549,8 +549,10 @@ const opProgress = {
   // Streamed progress (op:progress) carries no operation id. It belongs to the
   // oldest active operation: transfers (push/pull/fetch/clone) are the long ones
   // that quick actions get started on top of. Staging can be the older one, and is local.
-  _streamTarget() {
-    return this._ops.find(o => !o.local) || (this._loose = this._loose || { label: 'Working', pct: null });
+  // Progress main marks `local` (a large stage) is the other way round: it belongs to the
+  // oldest local operation — the index operations run one at a time, oldest first.
+  _streamTarget(local) {
+    return this._ops.find(o => !o.local === !local) || (this._loose = this._loose || { label: 'Working', pct: null });
   },
 
   _streamed(op) {
@@ -564,25 +566,34 @@ const opProgress = {
   },
 
   // Indeterminate update from a streamed event; never downgrades a real %.
-  indeterminate(label) {
-    const op = this._streamTarget();
+  indeterminate(label, local) {
+    const op = this._streamTarget(local);
     if (op.pct != null) return;
     this._streamLabel(op, label);
     this._streamed(op);
   },
 
   // Update with a real percentage (0-100) and optional label.
-  setPercent(v, label) {
-    const op = this._streamTarget();
+  setPercent(v, label, local) {
+    const op = this._streamTarget(local);
     op.pct = Math.max(0, Math.min(100, Math.round(v)));
     this._streamLabel(op, label);
     this._streamed(op);
   },
 
   // Time left / files / size of a transfer ({ text, title }), or null once it is over.
-  setTransfer(t) {
-    const op = this._streamTarget();
+  setTransfer(t, local) {
+    const op = this._streamTarget(local);
     op.transfer = t || null;
+    this._streamed(op);
+  },
+
+  // A local operation's measured part is over but the operation is not (a stage still
+  // refreshes the list): back to an indeterminate bar rather than a 100% that then waits.
+  streamOver(local) {
+    const op = this._streamTarget(local);
+    op.transfer = null;
+    op.pct = null;
     this._streamed(op);
   },
 
