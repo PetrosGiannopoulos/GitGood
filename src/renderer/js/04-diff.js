@@ -2702,9 +2702,13 @@ const SDU_MARK = { added: '+', removed: '−', modified: '~' };
 
 // The attributes that make a value cell editable (26-unity-edit.js wires them, delegated).
 // `edit` is { path } when the diff's new side is the working tree, else null. References are
-// never editable — there is no picker that could choose an asset honestly.
+// never editable — there is no picker that could choose an asset honestly. An empty value
+// (`assetBundleName:`) is. A .meta's identity is not: its guid is what every reference to
+// the asset points at, and the format versions are Unity's own bookkeeping.
+const UEDIT_READONLY = /^(guid|fileFormatVersion)$|(^|\.)serializedVersion$/;
 function unityEditAttrs(edit, doc, prop, value) {
-  if (!edit || value == null || /^\{fileID: /.test(value) || !/^(-?\d|[^{[]|\{[^{}]*\}$)/.test(value)) return '';
+  if (!edit || value == null || UEDIT_READONLY.test(String(prop)) || /^\{fileID: /.test(value) ||
+    (value !== '' && !/^(-?\d|[^{[]|\{[^{}]*\}$)/.test(value))) return '';
   return ` data-uedit="1" data-uedit-path="${escapeHtml(edit.path)}" data-doc="${escapeHtml(doc)}"` +
     ` data-prop="${escapeHtml(prop)}" data-value="${escapeHtml(value)}" title="Click to edit — writes the working-tree file"`;
 }

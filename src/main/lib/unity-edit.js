@@ -290,4 +290,100 @@ function multiAssetRows(files, { maxRows = 400 } = {}) {
   return { rows: out, truncated: rows.size > maxRows, ambiguous };
 }
 
-module.exports = { encodeYamlScalar, setUnityValues, docRange, locateDoc, objectDocs, docLabel, normProp, multiAssetRows };
+// ---------- One file, whole (the ⚙ Properties view) ----------
+
+// Does the text hold `--- !u!` documents? A .meta (and a few settings files) is one plain
+// YAML map instead, read by metaComponents.
+const hasDocs = (text) => /^--- !u!/m.test(String(text || ''));
+
+// Every object in a parsed asset, as the Properties view lists them: the hierarchy depth-first
+// in Unity's order, then everything outside it (a material, RenderSettings, a clip) in file
+// order. Each is an owner as objectDocs understands `node`, so expanding one asks
+// objectDocs for exactly its documents. → [{ id, name, kind, depth, parent, comps, props }]
+function fileObjectList(docs, guidPaths = {}) {
+  const owners = new Map();
+  for (const d of docs.values()) {
+    if (d.stripped) continue;
+    const owner = hierarchyNodeOf(docs, d.id) || d.id;
+    if (!owners.has(owner)) owners.set(owner, { id: owner, comps: [], props: 0 });
+    const o = owners.get(owner);
+    o.props += d.props.size;
+    if (d.id !== owner || d.type !== 'GameObject') o.comps.push(docLabel(d, guidPaths));
+  }
+  const nameOf = (id) => {
+    const d = docs.get(id);
+    if (!d) return '?';
+    if (d.name) return d.name;
+    return docLabel(d, guidPaths);
+  };
+  const kindOf = (id) => {
+    const d = docs.get(id);
+    if (!d) return '';
+    return d.type === 'PrefabInstance' ? 'Prefab instance' : d.type;
+  };
+  const h = hierarchyOf(docs);
+  const children = new Map();
+  const roots = [];
+  for (const [id, n] of h.nodes) {
+    if (!owners.has(id)) continue;
+    const p = n.parent && h.nodes.has(n.parent) && owners.has(n.parent) ? n.parent : null;
+    if (!p) roots.push(id);
+    else { if (!children.has(p)) children.set(p, []); children.get(p).push(id); }
+  }
+  const order = (ids) => ids.sort((a, b) => (h.index.has(a) ? h.index.get(a) : 1e9) - (h.index.has(b) ? h.index.get(b) : 1e9));
+  const out = [];
+  const seen = new Set();
+  const walk = (id, depth, parent) => {
+    if (seen.has(id)) return;   // a broken file whose parents loop must still end
+    seen.add(id);
+    const o = owners.get(id);
+    out.push({ id, name: nameOf(id), kind: kindOf(id), depth, parent, comps: o.comps.slice(0, 16), props: o.props, inHierarchy: true });
+    const path = parent ? parent + '/' + nameOf(id) : nameOf(id);
+    for (const c of order(children.get(id) || [])) walk(c, depth + 1, path);
+  };
+  for (const r of order(roots)) walk(r, 0, '');
+  for (const [id, o] of owners) {
+    if (seen.has(id)) continue;
+    out.push({ id, name: nameOf(id), kind: kindOf(id), depth: 0, parent: '', comps: o.comps.slice(0, 16), props: o.props, inHierarchy: false });
+  }
+  return out;
+}
+
+// A .meta (or any document-less Unity YAML) as inspector components: the importer's map
+// (`TextureImporter`, `ModelImporter`, …) is one, the file's own scalars (fileFormatVersion,
+// guid, timeCreated) another. Keys stay whole — `doc` is null for these files, so the writer
+// needs `ModelImporter.materials.materialImportMode` — and `strip` is what the view drops.
+// Empty values (`assetBundleName:`) are included as '' — they are properties too, and the
+// ones people most often set — but a key that only holds other keys is not.
+function metaComponents(text, maxProps = 2000) {
+  const { lines } = splitText(text);
+  const locs = new Map();
+  const values = flattenDocument(lines, locs);
+  const keys = [...locs.keys()];
+  const all = [];
+  const listed = new Set();
+  keys.forEach((k, i) => {
+    if (values.has(k)) { all.push([k, values.get(k)]); listed.add(k); return; }
+    if (!locs.get(k).empty) return;
+    const next = keys[i + 1];
+    if (next && (next.startsWith(k + '.') || next.startsWith(k + '['))) return;
+    all.push([k, '']);
+    listed.add(k);
+  });
+  for (const [k, v] of values) if (!listed.has(k)) all.push([k, v]);
+  const groups = new Map();
+  for (const [k, v] of all) {
+    const seg = /^[^.[]+/.exec(k)[0];
+    const g = seg === k ? 'File' : seg;
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push([k, v]);
+  }
+  const out = [];
+  for (const [type, props] of groups) {
+    out.push({ id: '', type, strip: type === 'File' ? '' : type + '.', self: type !== 'File', total: props.length, props: props.slice(0, maxProps) });
+  }
+  out.sort((a, b) => (b.self - a.self));
+  return out;
+}
+
+module.exports = { encodeYamlScalar, setUnityValues, docRange, locateDoc, objectDocs, docLabel, normProp, multiAssetRows, hasDocs, fileObjectList, metaComponents };

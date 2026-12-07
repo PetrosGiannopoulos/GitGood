@@ -191,32 +191,56 @@ document.addEventListener('click', (e) => {
 
 // ---------- "All properties" of one object ----------
 
+// `host` carries data-uedit-path and data-node (empty for a .meta, which is read whole), and
+// data-max once "Show all" was asked for. Calling it again on a filled host re-reads the file
+// in place — the old rows stay up until the new arrive, and the filter keeps its text.
 async function unityLoadAllProps(host) {
   if (!host || host.dataset.loading) return;
   host.dataset.loading = '1';
   const path = host.dataset.ueditPath, node = host.dataset.node;
-  const r = await gs.unityObjectProps({ path, node });
+  const max = Number(host.dataset.max) || undefined;
+  let r;
+  try { r = await gs.unityObjectProps({ path, node, maxProps: max }); } finally { delete host.dataset.loading; }
   if (!host.isConnected) return;
+  // A value being typed in the old rows wins over a fresh read.
+  if (host.querySelector('.uedit-open, .uedit-saving')) return;
   if (!r.ok) { host.innerHTML = `<div class="imgdiff-error">${escapeHtml(r.error || 'Could not read the file')}</div>`; return; }
+  const oldFilter = host.querySelector('.uall-filter');
+  const keepFilter = oldFilter ? oldFilter.value : '';
   const refs = { assetPaths: r.data.assetPaths || {}, objectNames: r.data.objectNames || {} };
   const edit = { path };
   const comps = r.data.components || [];
-  if (!comps.length) { host.innerHTML = `<div class="sdu-insp-empty">This object is not in the working-tree file any more.</div>`; return; }
+  if (!comps.length) { host.innerHTML = `<div class="sdu-insp-empty">${r.data.meta ? 'This file holds no properties.' : 'This object is not in the working-tree file any more.'}</div>`; return; }
+  const shown = (k, strip) => prettyUnityProp(strip && k.startsWith(strip) ? k.slice(strip.length) : k);
+  const total = comps.reduce((n, c) => n + c.total, 0);
   host.innerHTML =
-    `<input type="search" class="uall-filter commit-search" placeholder="Filter properties…" />` +
+    (total > 8 ? `<input type="search" class="uall-filter commit-search" placeholder="Filter properties…" />` : '') +
     comps.map(c =>
       `<details class="sdu-comp uall-comp" open><summary><span class="sdu-ctype">${escapeHtml(c.type)}</span>` +
         `<span class="sdu-count">${c.total} propert${c.total === 1 ? 'y' : 'ies'}</span></summary>` +
         `<table class="sdu-props">${c.props.map(([k, v]) =>
-          `<tr data-search="${ueditAttr((k + ' ' + prettyUnityProp(k)).toLowerCase())}"><td class="sdu-prop" title="${ueditAttr(k)}">${escapeHtml(prettyUnityProp(k))}</td>` +
-          `<td class="sdu-after uall-val"${unityEditAttrs(edit, c.id, k, v)}>${prettyUnityValue(v, refs)}</td></tr>`).join('')}</table>` +
-        (c.total > c.props.length ? `<div class="sdu-more">…and ${c.total - c.props.length} more (open the file in an editor for those)</div>` : '') +
+          `<tr data-search="${ueditAttr((k + ' ' + shown(k, c.strip)).toLowerCase())}"><td class="sdu-prop" title="${ueditAttr(k)}">${escapeHtml(shown(k, c.strip))}</td>` +
+          `<td class="sdu-after uall-val"${unityEditAttrs(edit, c.id, k, v)}>${v === '' ? '<span class="uall-empty">(empty)</span>' : prettyUnityValue(v, refs)}</td></tr>`).join('')}</table>` +
+        (c.total > c.props.length ? `<div class="sdu-more">…and ${c.total - c.props.length} more ` +
+          `<button type="button" class="mini-btn" data-uall-more="${c.total}">Show all ${c.total}</button></div>` : '') +
       `</details>`).join('');
   const filter = host.querySelector('.uall-filter');
-  filter.oninput = () => {
-    const terms = filter.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    host.querySelectorAll('tr[data-search]').forEach(tr => { tr.style.display = terms.every(t => tr.dataset.search.includes(t)) ? '' : 'none'; });
-  };
+  if (filter) {
+    filter.oninput = () => {
+      const terms = filter.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      host.querySelectorAll('tr[data-search]').forEach(tr => { tr.style.display = terms.every(t => tr.dataset.search.includes(t)) ? '' : 'none'; });
+    };
+    if (keepFilter) { filter.value = keepFilter; filter.oninput(); }
+  }
+  host.querySelectorAll('[data-uall-more]').forEach(b => {
+    b.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      host.dataset.max = String(Math.max(Number(host.dataset.max) || 0, Number(b.dataset.uallMore)));
+      b.disabled = true;
+      unityLoadAllProps(host);
+    };
+  });
 }
 
 // ---------- Texture import settings ----------

@@ -2523,3 +2523,39 @@ select.utex-in { flex: 1; min-width: 0; }
 .umulti-block .sdu-path { color: var(--muted-text); }
 .umulti-mixed { color: var(--muted-text); font-style: italic; }
 .umulti-files { width: 1%; white-space: nowrap; color: var(--muted-text); font-size: 10px; cursor: help; }
+
+/* ---- File properties (27-file-props.js) ---- */
+.diff-props-btn.active { color: var(--gold-accent); border-color: var(--gold-accent); }
+.fp-head .fp-actions { margin-left: auto; display: inline-flex; gap: 6px; }
+.fp-sec { margin-bottom: 16px; }
+.fp-grid { display: grid; grid-template-columns: 1fr; gap: 2px; }
+.fp-row { display: flex; align-items: center; gap: 10px; font-size: 12px; min-height: 24px; padding: 1px 4px; border-radius: 2px; }
+.fp-row:hover { background: var(--bg-raised); }
+.fp-label { flex: 0 0 160px; color: var(--text-dim); }
+.fp-val { flex: 1; min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; }
+.fp-path { font-family: var(--font-mono); font-size: 11px; word-break: break-all; }
+.fp-dim { color: var(--muted-text); font-size: 11px; }
+.fp-warn { color: var(--crusader-red-bright); }
+.fp-check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.fp-check input:disabled + span { opacity: .5; }
+.fp-check:has(input:disabled) { cursor: help; }
+.fp-in { font-family: var(--font-mono); font-size: 11px; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 2px; padding: 1px 4px; }
+.fp-story { font-size: 11px; color: var(--muted-text); padding: 4px 4px 0 174px; }
+.fp-story code, .fp-val code { font-family: var(--font-mono); font-size: 11px; }
+.fp-attr { font-family: var(--font-mono); font-size: 10px; padding: 0 5px; border: 1px solid var(--border); border-radius: 2px; color: var(--text-dim); }
+.fp-meta > summary { cursor: pointer; list-style: revert; }
+.fp-meta > summary:hover { color: var(--gold-accent); }
+.fp-objs-bar { display: flex; align-items: center; gap: 8px; }
+.fp-objs-bar .uall-filter { flex: 1; }
+.fp-obj { margin-left: calc(var(--fp-depth, 0) * 14px); }
+.fp-obj > summary { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.fp-obj.outside > summary .sdu-name { font-style: italic; }
+.fp-obj-comps { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.fp-obj > summary .sdu-count { margin-left: auto; white-space: nowrap; }
+.fp-obj-body { padding: 2px 0 6px 14px; }
+.uall-empty { color: var(--muted-text); font-style: italic; }
+.fp-hidden-list { max-height: 50vh; overflow: auto; margin-top: 6px; border: 1px solid var(--border); }
+.fp-hidden-row { display: flex; align-items: center; gap: 8px; padding: 3px 8px; font-size: 12px; cursor: pointer; }
+.fp-hidden-row:hover { background: var(--bg-raised); }
+.fp-hidden-row code { font-family: var(--font-mono); font-size: 11px; word-break: break-all; flex: 1; }
+.fp-hidden-filter { width: 100%; }

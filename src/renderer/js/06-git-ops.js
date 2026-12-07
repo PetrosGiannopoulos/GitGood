@@ -1635,6 +1635,7 @@ document.addEventListener('click', (e) => {
   const btn = e.target.closest('.diff-view-btn');
   if (!btn) return;
   if (btn.dataset.diffpopout) { openDiffPopout(); return; }
+  if (btn.dataset.diffprops) { if (typeof toggleFileProps === 'function') toggleFileProps(); return; }
   setDiffMode(btn.dataset.diffmode);
 });
 

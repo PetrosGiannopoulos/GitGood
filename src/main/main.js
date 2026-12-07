@@ -14,7 +14,8 @@ const { templateList: gitignoreTemplateList, buildGitignore, findUnityProjects }
 const { FORGE_PAGE_SIZE, forgePageInfo } = require('./lib/forge-paging');
 const { smartKind, parseLfsPointer, parseUnityYaml, referencedGuids, changedValueGuids, diffUnity, hierarchyNodeOf } = require('./lib/smart-diff');
 const { parseTextureImport, diffTextureImport, applyTextureChanges } = require('./lib/texture-import');
-const { setUnityValues, objectDocs, docLabel, multiAssetRows } = require('./lib/unity-edit');
+const { setUnityValues, objectDocs, docLabel, multiAssetRows, hasDocs, fileObjectList, metaComponents } = require('./lib/unity-edit');
+const fprops = require('./lib/file-props');
 const { mergeUnityYaml } = require('./lib/unity-merge');
 const { lfsOptOutPattern, appendLfsOptOuts } = require('./lib/lfs-optout');
 const { trimDiffForPrompt, buildCommitSuggestPrompt, parseCommitSuggestion } = require('./lib/commit-suggest');
@@ -6503,13 +6504,22 @@ ipcMain.handle('unity:setValues', wrap(async (_, { files }) => {
 
 // Every component of one object in the working-tree file, every property — the inspector's
 // "All properties", which the diff alone cannot show (it only carries what changed).
-ipcMain.handle('unity:objectProps', wrap(async (_, { path: filePath, node }) => {
+// `maxProps` lifts the per-component cap ("Show all"); a document-less file (a .meta) is
+// read whole, its importer as one component (metaComponents), and `node` is ignored.
+const OBJECT_PROPS_MAX = 50000;
+ipcMain.handle('unity:objectProps', wrap(async (_, { path: filePath, node, maxProps }) => {
   ensureGit();
   const { text } = readWorktreeUnityText(filePath);
+  const cap = Math.max(1, Math.min(OBJECT_PROPS_MAX, Number(maxProps) || 600));
+  if (!hasDocs(text)) {
+    const components = metaComponents(text, cap);
+    const names = await unityValueNames(new Map(), components.flatMap(c => c.props.map(p => p[1])), {});
+    return Object.assign({ components, meta: true }, names);
+  }
   const docs = parseUnityYaml(text);
   const refGuids = referencedGuids(docs);
   const guidPaths = withPackageGuids(await resolveGuids(refGuids), refGuids);
-  const components = objectDocs(docs, node, guidPaths);
+  const components = objectDocs(docs, node, guidPaths, cap);
   const names = await unityValueNames(docs, components.flatMap(c => c.props.map(p => p[1])), guidPaths);
   return Object.assign({ components }, names);
 }));
@@ -6566,6 +6576,231 @@ ipcMain.handle('unity:multiAssets', wrap(async (_, { paths }) => {
   const values = res.rows.flatMap(r => r.entries.map(e => e.value));
   const { assetPaths } = await unityValueNames(new Map(), values, guidPaths);
   return Object.assign(res, { errors, assetPaths, skipped: Math.max(0, (paths || []).length - list.length) });
+}));
+
+// Every object in one working-tree Unity file — changed or not — for the ⚙ Properties view.
+// Only the list crosses IPC; an object's properties are read when it is expanded
+// (unity:objectProps), since a scene can hold tens of thousands of them.
+ipcMain.handle('unity:fileObjects', wrap(async (_, { path: filePath }) => {
+  ensureGit();
+  const { text } = readWorktreeUnityText(filePath);
+  if (!hasDocs(text)) return { meta: true, objects: [] };
+  const docs = parseUnityYaml(text);
+  const refGuids = referencedGuids(docs);
+  const guidPaths = withPackageGuids(await resolveGuids(refGuids), refGuids);
+  return { meta: false, objects: fileObjectList(docs, guidPaths) };
+}));
+
+// ---------- File properties (Changes → ⚙ Properties) ----------
+// What a file *is*, beyond its content: on disk (size, read-only), in the index (the
+// executable bit, assume-unchanged / skip-worktree), to .gitattributes (LFS, text/eol) and in
+// its bytes (line endings, byte-order mark). Pure half: lib/file-props.js. Every property is
+// the working-tree file's, whichever Changes section it was selected in.
+
+const FILE_TEXT_SCAN = 8 * 1024 * 1024;     // counted for the panel; past it, a sample
+const FILE_TEXT_EDIT_MAX = 64 * 1024 * 1024; // rewritten for line endings / BOM
+
+// One path, as git names it: literal, so `[Big].png` is not a glob.
+const litPath = (p) => ':(literal)' + p;
+
+async function gitConfigValue(key) {
+  try { return (await ensureGit().raw(['config', '--get', key])).trim() || null; } catch (e) { return null; }
+}
+
+async function filePropsOf(relPath) {
+  ensureGit();
+  const full = worktreeFile(relPath);
+  const g = ensureGit();
+  const out = { path: relPath, exists: false };
+  let st = null;
+  try { st = fs.lstatSync(full); } catch (e) {}
+  if (st) {
+    out.exists = true;
+    out.isDir = st.isDirectory();
+    out.symlink = st.isSymbolicLink();
+    out.size = st.size;
+    out.mtime = st.mtimeMs;
+    out.readOnly = !(st.mode & 0o200);
+    out.execOnDisk = process.platform !== 'win32' && !!(st.mode & 0o100);
+  }
+  if (st && st.isFile()) {
+    const n = Math.min(st.size, FILE_TEXT_SCAN);
+    const buf = Buffer.alloc(n);
+    const fd = fs.openSync(full, 'r');
+    try { fs.readSync(fd, buf, 0, n, 0); } finally { fs.closeSync(fd); }
+    out.text = fprops.textFacts(buf);
+    out.text.sampled = st.size > n;
+    out.text.editable = st.size <= FILE_TEXT_EDIT_MAX;
+    out.lfsPointer = st.size <= 1024 ? parseLfsPointer(buf.toString('utf8')) : null;
+  }
+  const [stage, tags, headTree, attrs, autocrlf, coreEol, fileMode, lfsClean] = await Promise.all([
+    g.raw(['ls-files', '-s', '-z', '--', litPath(relPath)]).catch(() => ''),
+    g.raw(['ls-files', '-v', '-z', '--', litPath(relPath)]).catch(() => ''),
+    // ls-tree's paths are literal already (no pathspec magic there).
+    g.raw(['ls-tree', '-z', 'HEAD', '--', relPath]).catch(() => ''),
+    g.raw(['check-attr', '-z', '-a', '--', relPath]).catch(() => ''),
+    gitConfigValue('core.autocrlf'), gitConfigValue('core.eol'), gitConfigValue('core.filemode'),
+    gitConfigValue('filter.lfs.clean'),
+  ]);
+  out.index = fprops.parseIndexEntry(stage);
+  const tag = fprops.parseLsFilesTags(tags)[0];
+  out.assumeUnchanged = !!(tag && tag.assumeUnchanged);
+  out.skipWorktree = !!(tag && tag.skipWorktree);
+  const hm = /^(\d{6}) \w+ [0-9a-f]+\t/.exec(headTree.split('\0')[0] || '');
+  out.head = hm ? { mode: hm[1], executable: hm[1] === '100755' } : null;
+  out.attrs = fprops.parseCheckAttr(attrs);
+  const attr = (name) => { const a = out.attrs.find(x => x.name === name); return a ? a.value : null; };
+  out.lfs = attr('filter') === 'lfs';
+  out.lfsInstalled = !!lfsClean;
+  out.lfsLines = fs.existsSync(path.join(currentRepoPath, '.gitattributes'))
+    ? fprops.linesForPath(fs.readFileSync(path.join(currentRepoPath, '.gitattributes'), 'utf8'), relPath) : [];
+  out.config = { autocrlf, eol: coreEol, fileMode, sparse: (await gitConfigValue('core.sparsecheckout')) === 'true' };
+  out.unity = {
+    yaml: smartKind(relPath) === 'unity' || /\.meta$/i.test(relPath),
+    meta: /\.meta$/i.test(relPath),
+    metaPath: !/\.meta$/i.test(relPath) && fs.existsSync(full + '.meta') ? relPath + '.meta' : null,
+  };
+  return out;
+}
+
+ipcMain.handle('file:properties', wrap(async (_, { path: relPath }) => filePropsOf(relPath)));
+
+// Rewrite a working-tree file's bytes, keeping its permissions (a rename would not).
+function writeWorktreeBytes(full, buf) {
+  const mode = fs.statSync(full).mode;
+  const tmp = full + '.gitgood-edit';
+  try {
+    fs.writeFileSync(tmp, buf, { mode });
+    fs.renameSync(tmp, full);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch (_) {}
+    fs.writeFileSync(full, buf);
+  }
+}
+
+// One path into LFS (on) or out of it (off), through the root .gitattributes — the steps
+// withLfsLine's comment describes, each checked with check-attr, rolled back if a nested
+// .gitattributes still decides otherwise. The index is re-cleaned only when it can be done
+// without staging anything new: the file is tracked and had no unstaged changes.
+async function setFileLfs(relPath, on) {
+  const g = ensureGit();
+  if (on && !(await gitConfigValue('filter.lfs.clean'))) throw new Error('Git LFS is not installed for this user — run `git lfs install` first');
+  const full = worktreeFile(relPath);
+  if (!on && fs.existsSync(full) && fs.statSync(full).size <= 1024 && parseLfsPointer(fs.readFileSync(full, 'utf8'))) {
+    throw new Error(`${relPath} is still an LFS pointer on disk (never downloaded) — git lfs pull it first, or its pointer text would be committed as the file`);
+  }
+  const tracked = !!fprops.parseIndexEntry(await g.raw(['ls-files', '-s', '-z', '--', litPath(relPath)]).catch(() => ''));
+  // Asked before .gitattributes changes: afterwards the clean filter differs and every
+  // LFS file would look modified.
+  const unstaged = tracked ? (await g.raw(['diff', '--name-only', '-z', '--', litPath(relPath)])).length > 0 : true;
+  const ga = path.join(currentRepoPath, '.gitattributes');
+  const had = fs.existsSync(ga);
+  const orig = had ? fs.readFileSync(ga, 'utf8') : '';
+  const isLfs = async () => {
+    const a = fprops.parseCheckAttr(await g.raw(['check-attr', '-z', 'filter', '--', relPath]));
+    return !!a.find(x => x.name === 'filter' && x.value === 'lfs');
+  };
+  if ((await isLfs()) === on) return { changed: false };
+  // Emptied and not tracked (this view created it): removed rather than left as an empty file.
+  const gaTracked = had && !!fprops.parseIndexEntry(await g.raw(['ls-files', '-s', '-z', '--', '.gitattributes']).catch(() => ''));
+  const write = (t) => { if (!t && !gaTracked) { try { fs.unlinkSync(ga); } catch (e) {} } else fs.writeFileSync(ga, t, 'utf8'); };
+  let text = fprops.removePathLines(orig, relPath);
+  write(text);
+  if ((await isLfs()) !== on) {
+    text = fprops.withLfsLine(orig, relPath, on);
+    write(text);
+    if ((await isLfs()) !== on) {
+      write(orig);
+      throw new Error(`A .gitattributes in a sub-folder decides ${relPath}'s LFS state and outranks the root one — edit that file instead`);
+    }
+  }
+  let restaged = false;
+  if (tracked && !unstaged) {
+    await g.raw(['add', '--renormalize', '--', litPath(relPath)]);
+    restaged = true;
+  }
+  return { changed: true, restaged };
+}
+
+ipcMain.handle('file:setProperty', wrap(async (_, { path: relPath, prop, value }) => {
+  const g = ensureGit();
+  const full = worktreeFile(relPath);
+  const on = !!value;
+  const needTracked = async () => {
+    const e = fprops.parseIndexEntry(await g.raw(['ls-files', '-s', '-z', '--', litPath(relPath)]).catch(() => ''));
+    if (!e) throw new Error(`${relPath} is not tracked yet — stage it first; git keeps this flag in the index`);
+    return e;
+  };
+  const needFile = () => {
+    if (!fs.existsSync(full)) throw new Error(`${relPath} is not on disk`);
+    const st = fs.lstatSync(full);
+    if (!st.isFile()) throw new Error(`${relPath} is not a regular file`);
+    return st;
+  };
+  let note = null;
+  switch (prop) {
+    case 'readOnly': {
+      const st = needFile();
+      fs.chmodSync(full, on ? st.mode & ~0o222 : st.mode | 0o200);
+      break;
+    }
+    case 'executable': {
+      const e = await needTracked();
+      if (e.symlink || e.gitlink) throw new Error('Only a regular file has an executable bit');
+      await g.raw(['update-index', on ? '--chmod=+x' : '--chmod=-x', '--', relPath]);
+      // Where the file system keeps modes, the working tree must agree, or the next status
+      // reports the opposite change as unstaged.
+      if (process.platform !== 'win32' && fs.existsSync(full)) {
+        const m = fs.statSync(full).mode;
+        fs.chmodSync(full, on ? m | ((m & 0o444) >> 2) : m & ~0o111);
+      }
+      note = 'The mode change is staged';
+      break;
+    }
+    case 'assumeUnchanged':
+    case 'skipWorktree': {
+      await needTracked();
+      const flag = prop === 'assumeUnchanged' ? 'assume-unchanged' : 'skip-worktree';
+      await g.raw(['update-index', on ? `--${flag}` : `--no-${flag}`, '--', relPath]);
+      break;
+    }
+    case 'eol':
+    case 'bom': {
+      const st = needFile();
+      if (st.size > FILE_TEXT_EDIT_MAX) throw new Error(`${relPath} is too large to rewrite here`);
+      if (!(st.mode & 0o200)) throw new Error(`${relPath} is read-only — untick Read-only first`);
+      const buf = fs.readFileSync(full);
+      const facts = fprops.textFacts(buf);
+      if (facts.binary) throw new Error(`${relPath} is binary`);
+      if (facts.wide) throw new Error(`${relPath} is ${facts.bom.toUpperCase()} — only UTF-8 and ASCII files are rewritten here`);
+      if (buf.length <= 1024 && parseLfsPointer(buf.toString('utf8'))) throw new Error(`${relPath} is an LFS pointer, not its content`);
+      const next = prop === 'eol' ? fprops.convertEol(buf, value) : fprops.setUtf8Bom(buf, on);
+      if (!next.equals(buf)) writeWorktreeBytes(full, next);
+      break;
+    }
+    case 'lfs': {
+      const r = await setFileLfs(relPath, on);
+      note = !r.changed ? null
+        : r.restaged ? `.gitattributes updated and the file re-staged ${on ? 'into' : 'out of'} LFS — commit both`
+        : `.gitattributes updated — the file goes ${on ? 'to LFS' : 'into plain git'} when you stage it`;
+      break;
+    }
+    default: throw new Error(`Unknown property: ${prop}`);
+  }
+  return { props: await filePropsOf(relPath), note };
+}));
+
+// Files hidden from Changes by assume-unchanged or skip-worktree. Nothing else lists them, so
+// this is the only way back for a flag set from the Properties view.
+// In a sparse checkout skip-worktree is how the files outside the cone are kept off disk —
+// clearing it would make each read as deleted — so those are counted, never offered.
+ipcMain.handle('file:hiddenList', wrap(async () => {
+  const out = await ensureGit().raw(['ls-files', '-v', '-z']);
+  const sparse = (await gitConfigValue('core.sparsecheckout')) === 'true';
+  let all = fprops.parseLsFilesTags(out).filter(x => x.assumeUnchanged || x.skipWorktree);
+  const sparseHidden = sparse ? all.filter(x => x.skipWorktree && !x.assumeUnchanged).length : 0;
+  if (sparse) all = all.filter(x => x.assumeUnchanged);
+  return { total: all.length, files: all.slice(0, 5000), sparse, sparseHidden };
 }));
 
 // Unity's built-in resources (default meshes, Default-Material, Arial) have fixed GUIDs and

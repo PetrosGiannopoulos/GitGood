@@ -1176,6 +1176,10 @@ function renderFileList(container, files, staged) {
         items.push({ label: 'Blame…', icon: '⚔', action: () => openBlame(f.path) });
         items.push({ label: 'File history…', icon: '⌛', action: () => openFileHistory(f.path) });
       }
+      if (selectedPaths.length === 1 && typeof showFileProperties === 'function') {
+        if (!items.length || items[items.length - 1] !== 'sep') items.push('sep');
+        items.push({ label: 'Properties…', icon: '⚙', action: () => showFileProperties(f.path, staged) });
+      }
       if (items.length) items.push('sep');
       // A deleted file has nothing on disk to open; main reports any it had to skip.
       if (!(selectedPaths.length === 1 && f.status === 'deleted')) {
@@ -1345,11 +1349,16 @@ async function selectFile(path, staged) {
   // working-tree watcher re-selects the open file after every filesystem event, and blanking
   // the pane for the duration of the git call each time is what the user sees as flicker.
   // Keeping the stale content up for those extra milliseconds is the lesser evil.
-  const renderKey = `${staged ? 'staged' : 'unstaged'}:${path}`;
-  if (state.diffRenderedKey !== renderKey) {
+  // The ⚙ Properties view (27-file-props.js) is a second drawing of the same file, keyed
+  // apart so switching between the two always redraws.
+  const propsView = typeof filePropsWanted === 'function' && filePropsWanted();
+  const renderKey = `${propsView ? 'props:' : ''}${staged ? 'staged' : 'unstaged'}:${path}`;
+  const sameView = state.diffRenderedKey === renderKey;
+  if (!sameView) {
     $('#diff-content').innerHTML = '<div class="empty-state"><span class="loading"></span></div>';
   }
   state.diffRenderedKey = renderKey;
+  if (propsView) { await renderFileProps(path, staged, sameView); return; }
 
   // A submodule is a single commit hash in the index, not file content. Its "diff" is two
   // raw SHAs, and line-level staging on it is meaningless — discarding lines used to report

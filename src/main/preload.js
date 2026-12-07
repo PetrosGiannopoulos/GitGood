@@ -54,6 +54,11 @@ const api = {
   unityTextureSettings: (paths) => ipcRenderer.invoke('unity:textureSettings', { paths }),
   unitySetTextureSettings: (paths, changes) => ipcRenderer.invoke('unity:setTextureSettings', { paths, changes }),
   unityMultiAssets: (paths) => ipcRenderer.invoke('unity:multiAssets', { paths }),
+  unityFileObjects: (path) => ipcRenderer.invoke('unity:fileObjects', { path }),
+  // File properties (27-file-props.js)
+  fileProperties: (path) => ipcRenderer.invoke('file:properties', { path }),
+  fileSetProperty: (path, prop, value) => ipcRenderer.invoke('file:setProperty', { path, prop, value }),
+  fileHiddenList: () => ipcRenderer.invoke('file:hiddenList'),
 
   // Staging
   stage: (files) => ipcRenderer.invoke('repo:stage', files),
