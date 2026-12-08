@@ -513,6 +513,8 @@ function multiUnityTargets() {
 
 function multiInspectorWanted() {
   if (!state.multiSelected || state.multiSelected.size < 2) return false;
+  // ⚙ Properties covers any files, Unity's or not (27-file-props.js renderMultiFileProps).
+  if (typeof filePropsWanted === 'function' && filePropsWanted() && multiSelectedPaths().size >= 2) return true;
   const t = multiUnityTargets();
   return t.textures.length + t.assets.length > 0;
 }
@@ -527,7 +529,7 @@ async function updateMultiInspector(force) {
     if (!_multi.shown) return;
     multiInspectorLeave();
     // Back to one file: show it (the one left selected, else the one shown before).
-    const one = state.multiSelected.size === 1 ? [...state.multiSelected][0] : null;
+    const one = state.multiSelected.size === 1 || (state.multiSelected.size && !state.selectedFile) ? [...state.multiSelected][0] : null;
     state.diffRenderedKey = null;
     if (one) { const i = one.indexOf(':'); return selectFile(one.slice(i + 1), one.slice(0, i) === 'staged'); }
     if (state.selectedFile) return selectFile(state.selectedFile, state.selectedFileStaged);
@@ -535,9 +537,19 @@ async function updateMultiInspector(force) {
     $('#diff-header-label').textContent = 'No file selected';
     return;
   }
-  const sig = [...state.multiSelected].sort().join('\n');
+  const propsMode = typeof filePropsWanted === 'function' && filePropsWanted();
+  const sig = (propsMode ? 'props\n' : '') + [...state.multiSelected].sort().join('\n');
   if (_multi.shown && _multi.sig === sig && !force) return;
   if (_multi.shown && force && unityEditBusy()) return;   // never wipe a half-made edit
+  // ⚙ Properties: every selected file's properties at once, as Unity's multi-object editing.
+  if (propsMode) {
+    const inPlace = _multi.shown && _multi.sig === sig && !!box.querySelector('.fprops-multi');
+    _multi.shown = true;
+    _multi.sig = sig;
+    state.diffRenderedKey = 'unity-multi';
+    $('#diff-header-label').textContent = `◈ ${multiSelectedPaths().size} files selected`;
+    return renderMultiFileProps([...multiSelectedPaths().keys()], inPlace);
+  }
   // The same selection again (the watcher, after an edit here): refresh the sections in
   // place, old content showing until the new arrives, rather than flashing a spinner.
   if (_multi.shown && _multi.sig === sig && box.querySelector('.umulti')) {

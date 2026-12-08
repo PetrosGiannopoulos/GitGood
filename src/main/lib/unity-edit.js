@@ -302,6 +302,81 @@ function multiAssetRows(files, { maxRows = 400 } = {}) {
   return { rows: out, truncated: rows.size > maxRows, ambiguous };
 }
 
+// Every property several files have in common, as Unity's multi-object editing shows them:
+// only objects and components present (once) in every file, and only properties every one of
+// them holds — whether or not anything changed. Each row carries every file's own key, doc and
+// value, so one edit can be written to all of them and a value that differs reads as mixed.
+//
+// files: [{ path, docs: Map }] (scenes, prefabs, assets — parseUnityYaml) or
+//        [{ path, meta: components }] (.meta files — metaComponents, keys whole, doc '').
+// → { groups: [{ object, component, strip, rows: [{ prop, entries: [{ path, doc, prop, value }] }] }],
+//     truncated, ambiguous }
+// Order follows the first file: its hierarchy, each object's components in Unity's order.
+const MULTI_SKIP = /^(m_Component|m_Children)(\[|\.|$)|^serializedVersion$/;
+function multiAllProps(files, { guidPaths = {}, maxRows = 4000 } = {}) {
+  if (!files.length) return { groups: [], truncated: false, ambiguous: 0 };
+  let ambiguous = 0;
+  // One "unit" per object|component: { key, object, component, strip, props: Map(norm → [real, value]), doc }.
+  const unitsOf = (f) => {
+    const out = new Map();
+    if (f.meta) {
+      for (const c of f.meta) {
+        const props = new Map();
+        for (const [k, v] of c.props) props.set(k, [k, v]);
+        out.set(c.type, { key: c.type, object: 'Import Settings', component: c.type, strip: c.strip || '', props, doc: '' });
+      }
+      return out;
+    }
+    const idx = assetIndex(f.docs, guidPaths, /\.prefab$/i.test(f.path));
+    for (const [key, ids] of idx.byKey) {
+      if (ids.length > 1) { out.set(key, null); continue; }
+      const d = f.docs.get(ids[0]);
+      const props = new Map();
+      for (const [k, v] of d.props) {
+        if (MULTI_SKIP.test(k)) continue;
+        const n = normProp(k);
+        if (!props.has(n)) props.set(n, [k, v]);
+      }
+      const { obj, comp } = idx.info.get(d.id);
+      out.set(key, { key, object: obj, component: comp, strip: '', props, doc: d.id });
+    }
+    return out;
+  };
+  const all = files.map(unitsOf);
+  // The first file's order: objects as its hierarchy lists them, components as Unity does.
+  let order = [...all[0].keys()];
+  if (files[0].docs) {
+    const idx0 = assetIndex(files[0].docs, guidPaths, /\.prefab$/i.test(files[0].path));
+    const seen = new Set();
+    order = [];
+    for (const o of fileObjectList(files[0].docs, guidPaths)) {
+      for (const c of objectDocs(files[0].docs, o.id, guidPaths, 0)) {
+        const w = idx0.info.get(c.id);
+        const k = w && w.obj + '|' + w.comp;
+        if (k && !seen.has(k)) { seen.add(k); order.push(k); }
+      }
+    }
+    for (const k of all[0].keys()) if (!seen.has(k)) order.push(k);
+  }
+  const groups = [];
+  let rows = 0, truncated = false;
+  for (const key of order) {
+    const units = all.map(u => u.get(key));
+    if (units.some(u => u === null)) { ambiguous++; continue; }
+    if (units.some(u => !u)) continue;
+    const g = { object: units[0].object, component: units[0].component, strip: units[0].strip, rows: [] };
+    for (const [n] of units[0].props) {
+      if (!units.every(u => u.props.has(n))) continue;
+      if (rows >= maxRows) { truncated = true; break; }
+      g.rows.push({ prop: n, entries: units.map((u, i) => { const [real, value] = u.props.get(n); return { path: files[i].path, doc: u.doc, prop: real, value }; }) });
+      rows++;
+    }
+    if (g.rows.length) groups.push(g);
+    if (truncated) break;
+  }
+  return { groups, truncated, ambiguous };
+}
+
 // ---------- One file, whole (the ⚙ Properties view) ----------
 
 // Does the text hold `--- !u!` documents? A .meta (and a few settings files) is one plain
@@ -398,4 +473,4 @@ function metaComponents(text, maxProps = 2000) {
   return out;
 }
 
-module.exports = { encodeYamlScalar, setUnityValues, docRange, locateDoc, objectDocs, docLabel, normProp, multiAssetRows, hasDocs, fileObjectList, metaComponents };
+module.exports = { encodeYamlScalar, setUnityValues, docRange, locateDoc, objectDocs, docLabel, normProp, multiAssetRows, multiAllProps, hasDocs, fileObjectList, metaComponents };

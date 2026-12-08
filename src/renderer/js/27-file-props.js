@@ -59,8 +59,12 @@ function toggleFileProps(on) {
   fileProps.on = on == null ? !fileProps.on : !!on;
   syncFilePropsButton();
   state.diffRenderedKey = null;
-  if (typeof multiInspectorWanted === 'function' && multiInspectorWanted()) {
-    if (fileProps.on) showToast('Properties show one file — select a single file', 'info', 3000);
+  // Several files selected: the pane is theirs, in whichever mode was just picked (a selection
+  // of scripts has no inspector without Properties, so updateMultiInspector falls back to one
+  // file's diff then).
+  if (typeof multiSelectedPaths === 'function' && multiSelectedPaths().size >= 2) {
+    _multi.sig = null;
+    updateMultiInspector(true);
     return;
   }
   if (state.selectedFile) selectFile(state.selectedFile, state.selectedFileStaged);
@@ -674,7 +678,10 @@ function uinspRows(ctx, doc, node, depth) {
     const search = (label + ' ' + n.path).toLowerCase();
     if (n.leaf) {
       const [key, v] = n.leaf;
-      html += uinspRow(escapeHtml(label), uinspField(ctx, doc, key, v), { depth, title: key, search, scrub: uinspScrubbable(ctx, doc, key, v) });
+      // Several files (ctx.leaf): the leaf holds a row index, drawn by uinspMultiField.
+      const field = ctx.leaf ? ctx.leaf(key, v) : uinspField(ctx, doc, key, v);
+      const scrub = ctx.leaf ? ctx.leafScrub(key, v) : uinspScrubbable(ctx, doc, key, v);
+      html += uinspRow(escapeHtml(label), field, { depth, title: key, search, scrub });
     }
     if (n.kids.size) {
       const isList = [...n.kids.values()].every(k => k.index != null);
@@ -857,7 +864,7 @@ function uinspBuild(field) {
   return undefined;
 }
 
-async function uinspCommit(field) {
+async function uinspCommitOne(field) {
   if (field._saving) return;
   const host = field.closest('.uall-host');
   if (!host) return;
@@ -922,19 +929,21 @@ async function uinspCommit(field) {
   }
   // A sibling left while this one was saving (its blur found it busy): save it now.
   const pending = ok && inputs.find(i => i.isConnected && uinspDirty(i) && document.activeElement !== i);
-  if (pending) uinspCommit(pending);
+  if (pending) uinspCommitOne(pending);
 }
 
 const uinspDirty = (i) => (i.type === 'checkbox' ? i.checked !== i.defaultChecked : i.value !== i.defaultValue);
 
 // Delegated once per panel: every inspector host in it (objects, the .meta) is redrawn often.
 function uinspWire(root) {
-  const isField = (el) => el && el.matches && el.matches('.uinsp-in[data-prop]') && el.closest('.uall-host');
+  const isField = (el) => el && el.matches &&
+    ((el.matches('.uinsp-in[data-prop]') && el.closest('.uall-host')) || (el.matches('.uinsp-in[data-mrow]') && el.closest('.fp-multi-host')));
+  const uinspCommit = (f) => (f.dataset.mrow != null ? uinspMultiCommit(f) : uinspCommitOne(f));
   root.addEventListener('toggle', (e) => {
     const det = e.target;
-    const host = det.closest && det.closest('.uall-host[data-look]');
+    const host = det.closest && det.closest('.uall-host[data-look], .fp-multi-host');
     if (!host || host._filtering || det.dataset.searchOpened) return;
-    const memo = filePropsMemo(host.dataset.ueditPath);
+    const memo = filePropsMemo(host.dataset.memo || host.dataset.ueditPath);
     if (det.classList.contains('uinsp-fold')) memo.folds.set(det.dataset.fold, det.open);
     else if (det.classList.contains('uinsp-comp')) { if (det.open) memo.closed.delete(det.dataset.ckey); else memo.closed.add(det.dataset.ckey); }
   }, true);
@@ -963,7 +972,7 @@ function uinspWire(root) {
     const lab = e.target.closest('[data-scrub]');
     if (!lab || e.button !== 0) return;
     const field = lab.classList.contains('uinsp-vl') ? lab.nextElementSibling : lab.parentElement.querySelector('.uinsp-val .uinsp-num');
-    if (!field || field.disabled || !isField(field)) return;
+    if (!field || field.disabled || !isField(field) || field.value.trim() === '') return;   // a mixed value has no start
     const start = Number(field.value.trim());
     if (!isFinite(start)) return;
     e.preventDefault();
@@ -991,6 +1000,539 @@ function uinspWire(root) {
     window.addEventListener('mousemove', move);
     window.addEventListener('mouseup', up, { once: true });
   });
+}
+
+// ---------- Several files: Unity's multi-object editing ----------
+// With ⚙ Properties on and several files selected, 26-unity-edit.js updateMultiInspector
+// hands the pane here. Files of one type get their shared Unity properties (unity:multiProps →
+// lib/unity-edit.js multiAllProps: only what every file has, a value that differs shown as —,
+// an edit written to every file, a vector's untouched components kept per file); textures get
+// the import form for all of them. Mixed types get Unity's "Narrow the Selection". The file's
+// own switches (read-only, LFS, line endings…) work across any selection, mixed ones shown
+// as an indeterminate tick.
+
+const FP_MULTI_MAX = 200;
+const _fpMulti = { seq: 0, last: null };
+
+// What "the same type" means here: a texture (the image or its .meta), a .meta of one kind of
+// asset (their importers match), or one file extension.
+function fpKindOf(path) {
+  if (isImagePath(path) || (/\.meta$/i.test(path) && isImagePath(path.slice(0, -5)))) return 'texture';
+  const ext = fileExt(path);
+  if (ext === 'meta') return 'meta:' + fileExt(path.slice(0, -5));
+  return 'ext:' + ext;
+}
+function fpKindLabel(kind, sample) {
+  if (kind === 'texture') return 'Texture';
+  if (kind.startsWith('meta:')) return `${uinspAssetKind(sample.slice(0, -5))[1]} — .meta`;
+  return uinspAssetKind(sample)[1];
+}
+const fpSideOf = (path) => (typeof multiSelectedPaths === 'function' ? multiSelectedPaths().get(path) === 'staged' : false);
+const fpTally = (vals) => {
+  const m = new Map();
+  vals.forEach(v => m.set(v, (m.get(v) || 0) + 1));
+  return [...m].map(([v, n]) => `${n} × ${escapeHtml(v)}`).join(' · ');
+};
+// A tick for several files: on, off, or indeterminate (fpMixedTicks) when they differ.
+function fpTri(prop, vals, { disabled, why } = {}) {
+  const on = vals.length > 0 && vals.every(Boolean), off = vals.every(v => !v);
+  return `<input type="checkbox" class="uinsp-check" data-fprop="${prop}"${on ? ' checked' : ''}${!on && !off ? ' data-mixed="1"' : ''}` +
+    `${disabled ? ' disabled' : ''}${why ? ` title="${fpAttr(why)}"` : ''}>`;
+}
+const fpMixedTicks = (root) => root.querySelectorAll('input[type=checkbox][data-mixed]').forEach(c => { c.indeterminate = true; });
+
+function fpMultiFileSectionsHtml(ps, paths) {
+  const memo = filePropsMemo('multi');
+  const ro = (html) => `<span class="uinsp-static">${html}</span>`;
+  const onDisk = ps.filter(p => p.exists && !p.isDir);
+  const inIndex = ps.length > 0 && ps.every(p => p.index);
+  const plainIndex = inIndex && ps.every(p => !p.index.symlink && !p.index.gitlink);
+  const notTracked = 'Every selected file must be tracked — stage new files first';
+  const file = uinspComp('fp|file', '▤', `File <span class="uinsp-cdim">${ps.length} files</span>`,
+    uinspRow('Files', ro(`${ps.length}${paths.length > ps.length ? ` <span class="fp-warn">(${paths.length - ps.length} could not be read)</span>` : ''}`)) +
+    uinspRow('Total size', ro(`${formatBytes(onDisk.reduce((n, p) => n + (p.size || 0), 0))}`)) +
+    uinspRow('Read-only', fpTri('readOnly', ps.map(p => p.readOnly), { disabled: onDisk.length !== ps.length,
+      why: onDisk.length !== ps.length ? 'Some selected paths are not files on disk' : 'The file system\'s read-only flag, for every selected file' })) +
+    uinspRow('Executable', fpTri('executable', ps.map(p => !!(p.index && p.index.executable)), { disabled: !plainIndex,
+      why: plainIndex ? 'The mode git records (100755) — changing it stages a mode change in every file' : notTracked })),
+    { closed: memo.closed.has('fp|file') });
+
+  let content = '';
+  const texts = ps.filter(p => p.text);
+  if (texts.length) {
+    const enc = (t) => (t.binary ? 'Binary' : t.bom ? FP_BOM[t.bom] : 'UTF-8 / ASCII');
+    const textOk = texts.length === ps.length && texts.every(p => !p.text.binary && !p.text.wide && p.text.editable && !p.lfsPointer);
+    const why = textOk ? '' : 'Only when every selected file is UTF-8/ASCII text on disk (not binary, not an LFS pointer)';
+    const eols = texts.filter(p => !p.text.binary && !p.text.wide).map(p => p.text.eol);
+    const same = eols.length && new Set(eols).size === 1 ? eols[0] : null;
+    const eolSel = textOk && eols.some(e => e !== 'none')
+      ? `<select class="uinsp-pop" data-fprop="eol">` +
+          (same === 'lf' || same === 'crlf' ? '' : `<option value="" selected disabled>${same ? FP_EOL[same] : '— (mixed)'}</option>`) +
+          ['lf', 'crlf'].map(k => `<option value="${k}"${same === k ? ' selected' : ''}>${same === k ? FP_EOL[k] : 'Convert all to ' + FP_EOL[k]}</option>`).join('') +
+        `</select>`
+      : '';
+    content = uinspComp('fp|content', '¶', 'Content',
+      uinspRow('Encoding', ro(fpTally(texts.map(p => enc(p.text))))) +
+      (eols.length ? uinspRow('Byte-order mark', fpTri('bom', ps.map(p => !!(p.text && p.text.bom === 'utf8')), { disabled: !textOk, why: why || 'A UTF-8 BOM (EF BB BF) at the start of every selected file' })) : '') +
+      (eols.length ? uinspRow('Line endings', eolSel + (same && eolSel ? '' : ` <span class="fp-dim">${fpTally(eols.map(e => FP_EOL[e] || e))}</span>`), { title: why }) : ''),
+      { closed: memo.closed.has('fp|content') });
+  }
+
+  const lfsOk = ps.every(p => p.lfsInstalled || p.lfs);
+  const git = uinspComp('fp|git', '⎇', 'Git',
+    uinspRow('Status', ro(fpTally(ps.map(p => fpStatusOf(p.path, fpSideOf(p.path)) || 'unchanged')))) +
+    uinspRow('Stored in Git LFS', fpTri('lfs', ps.map(p => p.lfs), { disabled: !lfsOk,
+      why: lfsOk ? 'Adds (or removes) a line per file in the root .gitattributes' : 'Git LFS is not installed (git lfs install)' })) +
+    uinspRow('Assume unchanged', fpTri('assumeUnchanged', ps.map(p => p.assumeUnchanged), { disabled: !inIndex,
+      why: inIndex ? 'git stops checking these files for changes — they leave the Changes list' : notTracked })) +
+    uinspRow('Skip worktree', fpTri('skipWorktree', ps.map(p => p.skipWorktree), { disabled: !inIndex,
+      why: inIndex ? 'git keeps its own copies and ignores yours, even on pull — they leave the Changes list' : notTracked })) +
+    `<div class="uinsp-btnrow"><button type="button" class="uinsp-btn" data-fp-hidden="1">Files hidden from Changes…</button></div>`,
+    { closed: memo.closed.has('fp|git') });
+  return file + content + git;
+}
+
+const fpMultiHostHtml = (paths, memoKey) =>
+  `<div class="fp-multi-host" data-memo="${fpAttr('multi:' + memoKey)}" data-paths="${fpAttr(JSON.stringify(paths))}">` +
+  `<div class="uinsp-loading"><span class="loading"></span> Reading ${paths.length} files…</div></div>`;
+
+// The .meta files of the selection, folded behind a header (loaded when opened).
+function fpMultiMetaFold(metas, title, kind, defaultOpen) {
+  const memo = filePropsMemo('multi');
+  const open = memo.metaOpen == null ? defaultOpen : memo.metaOpen;
+  return `<details class="uinsp-comp fp-mmeta"${open ? ' open' : ''}><summary class="uinsp-chead"><span class="uinsp-farrow"></span><span class="uinsp-cico">⚙</span>` +
+    `<span class="uinsp-cname">${title} <span class="uinsp-cdim">${metas.length} .meta files</span></span></summary>` +
+    fpMultiHostHtml(metas, 'meta-of:' + kind) + `</details>`;
+}
+
+function fpMultiUnityHtml(list, kinds, ps) {
+  if (kinds.size > 1) {
+    return uinspComp('fp|narrow', '☰', 'Narrow the Selection',
+      uinspHelp('Properties are edited together for files of one type, as in Unity. Narrow the selection to one type:') +
+      [...kinds].map(([k, paths]) => uinspRow(`${escapeHtml(uinspAssetKind(k === 'texture' ? 'x.png' : paths[0])[0])} ${escapeHtml(fpKindLabel(k, paths[0]))}`,
+        `<button type="button" class="uinsp-btn" data-narrow="${fpAttr(k)}">${paths.length} file${paths.length === 1 ? '' : 's'}</button>`)).join(''),
+      { cls: 'fp-narrow' });
+  }
+  const kind = [...kinds.keys()][0];
+  const metaOf = (p) => (/\.meta$/i.test(p) ? p : null) || ((ps.find(x => x.path === p) || {}).unity || {}).metaPath || null;
+  if (kind === 'texture') {
+    const texs = [...new Set(list.map(p => (/\.meta$/i.test(p) ? p.slice(0, -5) : p)))];
+    const memo = filePropsMemo('multi');
+    const metas = list.map(metaOf).filter(Boolean);
+    return uinspComp('fp|import', '▨', `Import Settings <span class="uinsp-cdim">${texs.length} textures</span>`,
+      `<div class="fp-tex-host" data-texs="${fpAttr(JSON.stringify(texs))}"></div>`, { closed: memo.closed.has('fp|import'), cls: 'fp-import' }) +
+      (metas.length === list.length ? fpMultiMetaFold([...new Set(metas)], 'All import properties', kind, false) : '');
+  }
+  if (kind.startsWith('meta:') || SMART_UNITY_EXT.has(kind.slice(4))) return fpMultiHostHtml(list, kind);
+  // Scripts, models, audio…: what Unity shows for them is their importer — the .meta.
+  const metas = list.map(metaOf);
+  return metas.every(Boolean) ? fpMultiMetaFold(metas, 'Import Settings', kind, true) : '';
+}
+
+function fpMultiToolbarHtml(list) {
+  return `<div class="uinsp-toolbar"><span class="uinsp-tab"><span class="uinsp-tab-ico">ⓘ</span>Properties</span>` +
+    `<span class="uinsp-hint" title="Every edit here is written to every selected file's working-tree copy.">✎ ${list.length} files · working tree</span>` +
+    `<span class="uinsp-tools">` +
+      `<button type="button" class="uinsp-btn${fileProps.debug ? ' on' : ''}" data-fp-act="debug" title="Unity's Debug inspector: also show what the normal inspector hides, under serialized names">Debug</button>` +
+      `<button type="button" class="uinsp-btn" data-fp-act="open">${escapeHtml(editorMenuLabel('Open in'))}</button>` +
+      `<button type="button" class="uinsp-btn" data-fp-act="diff">◆ Diff</button>` +
+    `</span></div>`;
+}
+
+function fpMultiHeadHtml(list, kinds, total) {
+  const one = kinds.size === 1 ? [...kinds][0] : null;
+  const ico = one ? uinspAssetKind(one[0] === 'texture' ? 'x.png' : one[1][0])[0] : '▤';
+  const what = one ? fpKindLabel(one[0], one[1][0]) : 'mixed types';
+  return `<div class="uinsp-assethead"><span class="uinsp-bigico uinsp-multiico">${ico}</span><span class="uinsp-atext">` +
+    `<span class="uinsp-aname">${list.length} ${escapeHtml(what)}${one ? ' files' : ''}</span>` +
+    `<span class="uinsp-asub">${escapeHtml(list.slice(0, 6).map(p => p.split('/').pop()).join(', '))}${list.length > 6 ? ` and ${list.length - 6} more` : ''}` +
+    `${total > list.length ? ` · <span class="fp-warn">only the first ${list.length} of ${total} are shown</span>` : ''}</span></span></div>`;
+}
+
+// Draw (or, in place, refresh) the Properties of several files.
+async function renderMultiFileProps(paths, inPlace) {
+  const box = document.getElementById('diff-content');
+  const seq = ++_fpMulti.seq;
+  const list = paths.slice(0, FP_MULTI_MAX);
+  // Ctrl/Shift-clicking through a list redraws per click: only the selection the clicks
+  // settle on is read. (Every git call shares one queue with diff/status/discard.)
+  if (!inPlace) {
+    if (!box.querySelector('.fprops-multi')) box.innerHTML = `<div class="uinsp fprops"><div class="uinsp-loading"><span class="loading"></span> Reading ${list.length} files…</div></div>`;
+    await new Promise(r => setTimeout(r, 150));
+    if (seq !== _fpMulti.seq) return;
+  }
+  // One batched call for the lot (file:propertiesMany), never one file:properties per file.
+  const r = await gs.filePropertiesMany(list);
+  if (seq !== _fpMulti.seq || !fileProps.on || state.diffRenderedKey !== 'unity-multi') return;
+  if (!r.ok) { box.innerHTML = `<div class="uinsp fprops">${uinspHelp(escapeHtml(r.error || 'Could not read the files'))}</div>`; return; }
+  const rs = r.data.map(d => (d.error ? { ok: false } : { ok: true, data: d }));
+  if (inPlace && typeof unityEditBusy === 'function' && unityEditBusy()) {
+    if (typeof scheduleWatchRefresh === 'function') scheduleWatchRefresh({ worktree: true });
+    return;
+  }
+  _fpMulti.last = list;
+  const ps = rs.filter(r => r.ok).map(r => r.data);
+  const kinds = new Map();
+  for (const p of list) { const k = fpKindOf(p); if (!kinds.has(k)) kinds.set(k, []); kinds.get(k).push(p); }
+  const sig = list.join('\n');
+  const root = box.querySelector('.fprops-multi');
+  if (inPlace && root && root.dataset.sig === sig) {
+    root.querySelector('.fp-file').innerHTML = fpMultiFileSectionsHtml(ps, list);
+    fpMixedTicks(root);
+    root.querySelectorAll('.fp-multi-host').forEach(h => { if (h._data) fpLoadMulti(h); });
+    const tex = root.querySelector('.fp-tex-host');
+    if (tex && tex.firstChild) mountTextureEditor(tex, JSON.parse(tex.dataset.texs));
+    return;
+  }
+  box.innerHTML = `<div class="uinsp fprops fprops-multi" data-sig="${fpAttr(sig)}">` +
+    `<div class="fp-head-host">${fpMultiToolbarHtml(list)}</div>` +
+    `<div class="uinsp-filewin">${fpMultiHeadHtml(list, kinds, paths.length)}${fpMultiUnityHtml(list, kinds, ps)}` +
+    `<div class="fp-file">${fpMultiFileSectionsHtml(ps, list)}</div></div></div>`;
+  fpMultiWire(box.querySelector('.fprops-multi'), list);
+}
+
+function fpMultiWire(root, list) {
+  const memo = filePropsMemo('multi');
+  fpMixedTicks(root);
+  const fillTex = () => {
+    const tex = root.querySelector('.fp-tex-host');
+    if (tex && tex.closest('details').open && !tex.firstChild) mountTextureEditor(tex, JSON.parse(tex.dataset.texs));
+  };
+  root.addEventListener('change', (e) => {
+    const el = e.target.closest('[data-fprop]');
+    if (el) fpSetMany(list, el.dataset.fprop, el.type === 'checkbox' ? el.checked : el.value);
+  });
+  root.addEventListener('click', (e) => {
+    if (e.target.closest('[data-fp-hidden]')) { e.preventDefault(); showHiddenFilesDialog(); return; }
+    const nar = e.target.closest('[data-narrow]');
+    if (nar) { e.preventDefault(); fpNarrow(nar.dataset.narrow); return; }
+    const act = e.target.closest('[data-fp-act]');
+    if (!act) return;
+    e.preventDefault();
+    const a = act.dataset.fpAct;
+    if (a === 'diff') toggleFileProps(false);
+    else if (a === 'open') openPathsInEditor(list);
+    else if (a === 'debug') {
+      fileProps.debug = !fileProps.debug;
+      act.classList.toggle('on', fileProps.debug);
+      root.querySelectorAll('.fp-multi-host').forEach(h => { if (h._data) uinspMultiDraw(h, h._data); });
+    }
+  });
+  root.addEventListener('toggle', (e) => {
+    const det = e.target;
+    if (!det.classList) return;
+    if (det.classList.contains('fp-mmeta')) {
+      memo.metaOpen = det.open;
+      const h = det.querySelector('.fp-multi-host');
+      if (det.open && h && !h._data) fpLoadMulti(h);
+      return;
+    }
+    if (!det.classList.contains('uinsp-comp') || !det.dataset.ckey || !det.dataset.ckey.startsWith('fp|')) return;
+    if (det.open) memo.closed.delete(det.dataset.ckey); else memo.closed.add(det.dataset.ckey);
+    if (det.classList.contains('fp-import')) fillTex();
+  }, true);
+  uinspWire(root);
+  root.querySelectorAll('.fp-multi-host').forEach(h => { const d = h.closest('details'); if (!d || d.open) fpLoadMulti(h); });
+  fillTex();
+}
+
+// Unity's "Narrow the Selection": keep only the files of one type.
+function fpNarrow(kind) {
+  const keep = new Set((_fpMulti.last || []).filter(p => fpKindOf(p) === kind));
+  state.multiSelected = new Set([...state.multiSelected].filter(k => keep.has(k.slice(k.indexOf(':') + 1))));
+  if (typeof renderChanges === 'function') renderChanges();
+  if (typeof updateSelectionBar === 'function') updateSelectionBar();
+}
+
+const FP_LABEL_MANY = { readOnly: 'read-only flag', executable: 'executable bit', bom: 'byte-order mark', eol: 'line endings',
+  lfs: 'LFS storage', assumeUnchanged: 'assume-unchanged', skipWorktree: 'skip-worktree' };
+
+// One of the file's own switches, set in every selected file.
+async function fpSetMany(paths, prop, value) {
+  const n = paths.length;
+  const redraw = () => renderMultiFileProps(_fpMulti.last || paths, true);
+  if ((prop === 'assumeUnchanged' || prop === 'skipWorktree') && value) {
+    const ok = await modal.confirm({
+      title: prop === 'assumeUnchanged' ? 'Assume unchanged?' : 'Skip worktree?',
+      message: `${n} files will disappear from Changes and git status, and ${prop === 'skipWorktree'
+        ? 'git will keep its own copies even when you pull — your edits stay local'
+        : 'git will stop looking at them, so changes you make will not be committed'}. ` +
+        'To bring them back: Properties → "Files hidden from Changes…", or the command palette.',
+      confirmText: `Hide ${n} files`,
+    });
+    if (!ok) { redraw(); return; }
+  }
+  if (prop === 'lfs') {
+    const ok = await modal.confirm({
+      title: value ? `Store ${n} files in Git LFS?` : `Take ${n} files out of Git LFS?`,
+      message: value
+        ? `A line per file is added to the root .gitattributes, so their content is stored in Git LFS from the next commit. Older commits are not changed.`
+        : `A line per file is added to the root .gitattributes, so from the next commit they are stored as ordinary git files. Older commits keep their LFS objects.`,
+      confirmText: value ? 'Store in LFS' : 'Store in plain git',
+    });
+    if (!ok) { redraw(); return; }
+  }
+  const fails = [];
+  let note = null;
+  try {
+    await withLoading(`Changing the ${FP_LABEL_MANY[prop] || prop} of ${n} files`, async () => {
+      for (const p of paths) {
+        const r = await gs.fileSetProperty(p, prop, value);
+        if (!r.ok) fails.push(`${p.split('/').pop()}: ${r.error}`);
+        else if (r.data && r.data.note) note = r.data.note;
+      }
+    }, { local: true });
+  } catch (e) { fails.push(e.message || String(e)); }
+  if (fails.length) showToast(`${n - fails.length} changed; ${fails.length} not — ${fails[0]}`, 'error', 9000);
+  else showToast(note && n === 1 ? note : `${FP_LABEL_MANY[prop] || prop} changed in ${n} files`, 'success', 2500);
+  await redraw();
+  if (typeof refreshStatus === 'function') refreshStatus();
+}
+
+async function fpLoadMulti(host) {
+  if (host.dataset.loading) return;
+  host.dataset.loading = '1';
+  let r;
+  try { r = await gs.unityMultiProps(JSON.parse(host.dataset.paths)); } finally { delete host.dataset.loading; }
+  if (!host.isConnected) return;
+  if (host.querySelector('.uedit-open, .uedit-saving')) return;   // a value being typed wins
+  if (!r.ok) { host.innerHTML = uinspHelp(escapeHtml(r.error || 'Could not read the files')); return; }
+  uinspMultiDraw(host, r.data);
+}
+
+const uinspEulerOf = (q, hint) => {
+  const hp = hint && uinspParts(hint);
+  if (hp) return uinspObj(hp);
+  const qp = uinspParts(q);
+  return qp ? uinspQuatToEuler(uinspObj(qp)) : null;
+};
+
+// One shared property's field across several files: the common value, or empty with "—"
+// where they differ (per component, for a vector), as Unity's multi-object editing shows it.
+function uinspMultiField(ctx, rows, i, cls = '') {
+  const row = rows[i];
+  const ents = row.entries;
+  const vals = ents.map(e => e.value);
+  const mixed = new Set(vals).size > 1;
+  const v = vals[0];
+  const data = `data-mrow="${i}"`;
+  const canAll = ents.every(e => unityEditAttrs({ path: e.path }, e.doc, e.prop, e.value));
+  const ro = ' disabled title="Not edited here (Unity\'s own bookkeeping, or the files disagree on its shape)"';
+  const part = (key, label, value, kind, can) =>
+    `<span class="uinsp-vpart"><label class="uinsp-vl"${can ? ' data-scrub="1"' : ''}>${escapeHtml(label)}</label>` +
+    `<input class="uinsp-in uinsp-num" ${data} data-kind="${kind}" data-part="${fpAttr(key)}" value="${fpAttr(value)}"${value === '' ? ' placeholder="—"' : ''} spellcheck="false"${can ? '' : ro}></span>`;
+  if (row.rot) {
+    const eul = ents.map((e, k) => uinspEulerOf(e.value, row.hints && row.hints[k] ? row.hints[k].value : null));
+    if (eul.some(x => !x)) return `<span class="uinsp-static">—</span>`;
+    return `<span class="uinsp-vec" data-group="1">` + ['x', 'y', 'z'].map(a => {
+      const s = new Set(eul.map(x => uinspNum(x[a])));
+      return part(a, a.toUpperCase(), s.size === 1 ? [...s][0] : '', 'rotation', canAll);
+    }).join('') + `</span>`;
+  }
+  if (vals.some(x => /^\{fileID:/.test(x))) {
+    return `<span class="uinsp-objf" title="References are shown, not changed here — there is no asset picker">` +
+      `<span class="uinsp-objico">◎</span><span class="uinsp-objname">${mixed ? '<span class="sdiff-absent">—</span>' : prettyUnityValue(v, ctx.refs)}</span><span class="uinsp-objdot">⊙</span></span>`;
+  }
+  const kinds = ents.map(e => ueditKind(e.value, e.prop));
+  const k = kinds[0] || { kind: 'text' };
+  const shape = (x) => (x ? (x.kind === 'vector' ? 'v:' + x.parts.map(p => p[0]).join(',') : x.kind) : 'none');
+  const same = kinds.every(x => shape(x) === shape(k));
+  const can = same && canAll;
+  const dis = can ? '' : ro;
+  if ((UEDIT_BOOL.test(row.prop) || UINSP_BOOLISH.test(row.prop)) && vals.every(x => x === '0' || x === '1')) {
+    return `<input type="checkbox" class="uinsp-in uinsp-check${cls ? ' ' + cls : ''}" ${data} data-kind="bool"${!mixed && v === '1' ? ' checked' : ''}${mixed ? ' data-mixed="1"' : ''}${dis}>`;
+  }
+  if (k.kind === 'vector' && same) {
+    const partVal = (pi) => { const s = new Set(kinds.map(x => x.parts[pi][1])); return s.size === 1 ? [...s][0] : ''; };
+    const nums = k.parts.map(p => Number(p[1]));
+    if (!mixed && isColorParts(k.parts) && nums.slice(0, 3).every(n => n >= 0 && n <= 1) && !fileProps.debug) {
+      const hex = '#' + k.parts.slice(0, 3).map(p => to255(p[1]).toString(16).padStart(2, '0')).join('');
+      const a = k.parts[3] ? Number(k.parts[3][1]) : null;
+      return `<span class="uinsp-color" data-group="1"><span class="uinsp-swatchbox"><input type="color" class="uinsp-in uinsp-swatch" ${data} data-kind="color" value="${hex}"${dis}>` +
+        (a != null ? `<span class="uinsp-abar"><span style="width:${Math.max(0, Math.min(1, a)) * 100}%"></span></span>` : '') + `</span>` +
+        (a != null ? part('a', 'A', k.parts[3][1], 'vector', can).replace('uinsp-num', 'uinsp-num uinsp-alpha') : '') + `</span>`;
+    }
+    return `<span class="uinsp-vec" data-group="1">` +
+      k.parts.map(([pk], pi) => part(pk, pk.length === 1 ? pk.toUpperCase() : uinspNice(pk), partVal(pi), 'vector', can)).join('') + `</span>`;
+  }
+  const shown = mixed ? '' : v;
+  const ph = mixed ? ' placeholder="—"' : '';
+  if (k.kind === 'number' && same) return `<input class="uinsp-in uinsp-num" ${data} data-kind="number" value="${fpAttr(shown)}"${ph} spellcheck="false"${dis}>`;
+  if (vals.some(x => /\n/.test(x) || x.length > 80)) return `<textarea class="uinsp-in uinsp-area" ${data} data-kind="text" rows="3"${ph} spellcheck="false"${dis}>${escapeHtml(shown)}</textarea>`;
+  return `<input class="uinsp-in" ${data} data-kind="text" value="${fpAttr(shown)}"${ph} spellcheck="false"${dis}>`;
+}
+
+// A number's label scrubs only when every file holds the same number (Unity does the same).
+function uinspMultiScrub(row) {
+  if (row.rot || new Set(row.entries.map(e => e.value)).size > 1) return false;
+  const e = row.entries[0];
+  const k = ueditKind(e.value, e.prop);
+  return !!(k && k.kind === 'number' && !UINSP_BOOLISH.test(row.prop) && row.entries.every(x => unityEditAttrs({ path: x.path }, x.doc, x.prop, x.value)));
+}
+
+function uinspMultiDraw(host, data) {
+  host._data = data;
+  const memo = filePropsMemo(host.dataset.memo);
+  const rows = [];
+  const add = (r) => { rows.push(r); return rows.length - 1; };
+  const ctx = { memo, refs: { assetPaths: data.assetPaths || {}, objectNames: {} } };
+  ctx.leaf = (key, i) => uinspMultiField(ctx, rows, i);
+  ctx.leafScrub = (key, i) => uinspMultiScrub(rows[i]);
+  const debug = fileProps.debug;
+  const objects = new Set(data.groups.map(g => g.object));
+  let html = '', lastObj = null;
+  for (const g of data.groups) {
+    if (objects.size > 1 && g.object !== lastObj) {
+      html += `<div class="uinsp-objhead">${SDU_CUBE}<span>${g.object === '(root)' ? 'Prefab root' : escapeHtml(g.object)}</span></div>`;
+      lastObj = g.object;
+    }
+    const doc = g.object + '|' + g.component;
+    const map = new Map(g.rows.map(r => [r.prop, r]));
+    const strip = g.strip || '';
+    const relOf = (p) => (strip && p.startsWith(strip) ? p.slice(strip.length) : p);
+    const script = map.has('m_Script');
+    const en = !debug && map.has('m_Enabled') ? uinspMultiField(ctx, rows, add(map.get('m_Enabled')), 'uinsp-cen') : '';
+    let list = debug ? g.rows : g.rows.filter(r => r.prop !== 'm_Enabled' && !UINSP_HIDDEN.test(relOf(r.prop)));
+    let body = '';
+    if (!debug && /Transform$/.test(g.component) && map.has('m_LocalPosition')) {
+      const vec = (label, p) => (map.has(p) ? uinspRow(label, uinspMultiField(ctx, rows, add(map.get(p))), { title: p, search: (label + ' ' + p).toLowerCase() }) : '');
+      body += vec('Position', 'm_LocalPosition');
+      if (map.has('m_LocalRotation')) {
+        const hint = map.get('m_LocalEulerAnglesHint');
+        body += uinspRow('Rotation', uinspMultiField(ctx, rows, add({ rot: true, prop: 'm_LocalRotation', entries: map.get('m_LocalRotation').entries, hints: hint ? hint.entries : null })),
+          { title: 'Euler angles — written as m_LocalRotation (and the hint Unity keeps beside it)', search: 'rotation m_localrotation' });
+      }
+      body += vec('Scale', 'm_LocalScale');
+      list = list.filter(r => !/^m_Local(Position|Rotation|Scale)$/.test(r.prop));
+    } else if (!debug && script) {
+      body += uinspRow('Script', uinspMultiField(ctx, rows, add(map.get('m_Script'))), { title: 'm_Script', cls: 'uinsp-script' });
+      list = list.filter(r => r.prop !== 'm_Script');
+    }
+    body += debug
+      ? list.map(r => { const i = add(r); return uinspRow(escapeHtml(relOf(r.prop)), uinspMultiField(ctx, rows, i), { title: r.prop, search: r.prop.toLowerCase(), scrub: uinspMultiScrub(r) }); }).join('')
+      : uinspRows(ctx, doc, uinspTree(list.map(r => [r.prop, add(r)]), strip), 0);
+    const name = escapeHtml(g.component === 'File' ? 'File' : uinspNice(g.component)) + (script ? ' <span class="uinsp-cdim">(Script)</span>' : '');
+    const ckey = 'c|' + doc;
+    html += uinspComp(ckey, uinspIcon(g.component, script), name, body || `<div class="uinsp-empty">No properties in common.</div>`,
+      { closed: memo.closed.has(ckey), head: en });
+  }
+  const notes = [];
+  const short = (p) => escapeHtml(p.split('/').pop());
+  if ((data.errors || []).length) notes.push(`${data.errors.length} left out: ` + data.errors.slice(0, 4).map(e => `<span title="${fpAttr(e.error)}">${short(e.path)}</span>`).join(', ') + (data.errors.length > 4 ? '…' : ''));
+  if (data.ambiguous) notes.push(`${data.ambiguous} object${data.ambiguous === 1 ? '' : 's'} left out where a name means more than one object in a file`);
+  if (data.truncated) notes.push('the list stops at the first 4,000 properties');
+  if (data.skipped) notes.push(`only the first ${(data.files || []).length + (data.errors || []).length} files are read`);
+  if (!data.groups.length) html = uinspHelp('These files have no properties in common.');
+  const top = host.scrollTop;
+  host._mrows = rows;
+  host.innerHTML = (rows.length > 12 ? `<div class="uinsp-pfilter"><input type="search" class="uinsp-search uall-filter" placeholder="Search properties…" spellcheck="false" /></div>` : '') +
+    (notes.length ? uinspHelp(notes.join(' · ')) : '') + html;
+  host.scrollTop = top;
+  fpMixedTicks(host);
+  const filter = host.querySelector('.uall-filter');
+  if (filter) {
+    filter.value = memo.propFilter;
+    filter.oninput = () => { memo.propFilter = filter.value; uinspFilter(host, filter.value); };
+    if (memo.propFilter) uinspFilter(host, memo.propFilter);
+  }
+  if (typeof unityWireImagePreviews === 'function' && !host._previews) { unityWireImagePreviews(host); host._previews = true; }
+}
+
+// An edit in the multi view: the new value for every file that holds the property. A vector
+// or rotation changes only the components typed — each file keeps its own others.
+async function uinspMultiCommit(field) {
+  if (field._saving) return;
+  const host = field.closest('.fp-multi-host');
+  const row = host && host._mrows && host._mrows[Number(field.dataset.mrow)];
+  if (!row) return;
+  const group = field.closest('[data-group]') || field;
+  const inputs = group === field ? [field] : [...group.querySelectorAll('.uinsp-in[data-mrow]')];
+  inputs.forEach(i => i.classList.remove('bad'));
+  const kind = field.dataset.kind;
+  const changed = inputs.filter(i => i.dataset.part && i.value.trim() !== '' && i.value !== i.defaultValue);
+  const badPart = changed.find(i => !UEDIT_NUM.test(i.value.trim()));
+  if (badPart) { badPart.classList.add('bad'); showToast(`"${badPart.value}" is not a number`, 'error', 3000); return; }
+  const parts = new Map(changed.map(i => [i.dataset.part, i.value.trim()]));
+  const byPath = new Map();
+  const add = (path, edit) => { if (!byPath.has(path)) byPath.set(path, []); byPath.get(path).push(edit); };
+  let label = prettyUnityProp(row.prop);
+  if (kind === 'rotation') {
+    if (!parts.size) return;
+    label = 'Rotation';
+    row.entries.forEach((e, k) => {
+      const h = row.hints && row.hints[k];
+      const eul = uinspEulerOf(e.value, h && h.value);
+      if (!eul) return;
+      for (const [a, v] of parts) eul[a] = Number(v);
+      const q = uinspEulerToQuat(eul.x, eul.y, eul.z);
+      const old = uinspParts(e.value);
+      const o = old ? uinspObj(old) : null;
+      if (o && (o.x * q.x + o.y * q.y + o.z * q.z + o.w * q.w) < 0) Object.keys(q).forEach(c => { q[c] = -q[c]; });
+      add(e.path, { doc: e.doc, prop: e.prop, value: `{x: ${uinspNum(q.x)}, y: ${uinspNum(q.y)}, z: ${uinspNum(q.z)}, w: ${uinspNum(q.w)}}`, expect: e.value });
+      if (h) add(h.path, { doc: h.doc, prop: h.prop, value: `{x: ${uinspNum(eul.x)}, y: ${uinspNum(eul.y)}, z: ${uinspNum(eul.z)}}`, expect: h.value });
+    });
+  } else {
+    let valueFor;
+    if (kind === 'bool') { const v = field.checked ? '1' : '0'; valueFor = () => v; }
+    else if (kind === 'number' || kind === 'text') {
+      const v = kind === 'number' ? field.value.trim() : field.value;
+      if (v === field.defaultValue) return;
+      if (v === '' && field.placeholder) { field.value = field.defaultValue; return; }   // a mixed value left alone
+      if (kind === 'number' && !UEDIT_NUM.test(v)) { field.classList.add('bad'); showToast(`"${v}" is not a number`, 'error', 3000); return; }
+      if (row.entries.some(e => /^\{/.test(e.value)) && !/^\{.*\}$/.test(v.trim())) { field.classList.add('bad'); return; }
+      valueFor = () => v;
+    } else if (kind === 'vector' || kind === 'color') {
+      if (kind === 'color') {
+        const hex = field.value.slice(1);
+        ['r', 'g', 'b'].forEach((c, n) => parts.set(c, from255(parseInt(hex.slice(n * 2, n * 2 + 2), 16))));
+      }
+      if (!parts.size) return;
+      valueFor = (e) => {
+        const own = new Map(uinspParts(e.value) || []);
+        for (const [p, v] of parts) if (own.has(p)) own.set(p, v);
+        return `{${[...own].map(([a, b]) => `${a}: ${b}`).join(', ')}}`;
+      };
+    } else return;
+    for (const e of row.entries) {
+      const nv = valueFor(e);
+      if (nv != null && nv !== e.value) add(e.path, { doc: e.doc, prop: e.prop, value: nv, expect: e.value });
+    }
+  }
+  const sent = inputs.map(i => (i.type === 'checkbox' ? i.checked : i.value));
+  const settle = (ok) => inputs.forEach((i, n) => {
+    if (i.type === 'checkbox') {
+      if (ok) { i.defaultChecked = sent[n]; i.indeterminate = false; delete i.dataset.mixed; } else { i.checked = i.defaultChecked; if (i.dataset.mixed) i.indeterminate = true; }
+    } else if (ok) { i.defaultValue = sent[n]; if (sent[n] !== '') i.removeAttribute('placeholder'); }
+    else if (i.value === sent[n]) i.value = i.defaultValue;
+  });
+  if (!byPath.size) { settle(true); return; }   // every file already holds it
+  const files = [...byPath].map(([path, edits]) => ({ path, edits }));
+  inputs.forEach(i => { i._saving = true; i.classList.add('uedit-saving'); });
+  let res = null;
+  try {
+    res = await withLoading(`Setting ${label} in ${files.length} file${files.length === 1 ? '' : 's'}`, () => ueditWrite(files), { local: true });
+  } catch (err) { showToast(err.message || String(err), 'error', 7000); }
+  let ok = 0;
+  const fails = [];
+  const all = row.entries.concat(row.hints || []);
+  (res || []).forEach((f, fi) => (f.results || []).forEach((x, xi) => {
+    const ed = files[fi].edits[xi];
+    if (x.ok) {
+      ok++;
+      const ent = all.find(en => en.path === f.path && en.prop === ed.prop && en.doc === ed.doc);
+      if (ent) ent.value = ed.value;
+    } else fails.push(`${f.path.split('/').pop()}: ${x.error || f.error || 'not written'}`);
+  }));
+  inputs.forEach(i => { i._saving = false; i.classList.remove('uedit-saving'); });
+  settle(ok > 0);
+  if (ok) {
+    const r = field.closest('.uinsp-row, .uinsp-chead');
+    if (r) { r.classList.remove('uedit-saved'); void r.offsetWidth; r.classList.add('uedit-saved'); }
+  }
+  if (fails.length) showToast(`Set in ${files.length - new Set(fails.map(f => f.split(':')[0])).size} file(s); ${fails.length} not written — ${fails[0]}`, 'error', 9000);
+  // A sibling component typed into while this saved: save it now.
+  const pending = ok && inputs.find(i => i.isConnected && uinspDirty(i) && i.value.trim() !== '' && document.activeElement !== i);
+  if (pending) uinspMultiCommit(pending);
 }
 
 // ---------- Files hidden from Changes ----------

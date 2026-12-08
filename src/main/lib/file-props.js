@@ -104,6 +104,30 @@ function parseCheckAttr(out) {
   return list;
 }
 
+// The same three outputs for many paths at once (⚙ Properties with several files selected —
+// one git call for the lot instead of one per file). → Map(path → value).
+// `ls-files -s -z`: "mode sha stage<TAB>path"; a conflicted path has several stages, the first wins.
+function parseIndexEntries(out) {
+  const map = new Map();
+  for (const e of String(out || '').split('\0')) {
+    const tab = e.indexOf('\t');
+    if (tab < 0) continue;
+    const p = e.slice(tab + 1);
+    if (!map.has(p)) map.set(p, parseIndexEntry(e));
+  }
+  return map;
+}
+// `check-attr -z -a -- <paths>`: path NUL attr NUL value NUL, repeated across every path.
+function parseCheckAttrMany(out) {
+  const map = new Map();
+  const parts = String(out || '').split('\0');
+  for (let i = 0; i + 2 < parts.length; i += 3) {
+    if (!map.has(parts[i])) map.set(parts[i], []);
+    map.get(parts[i]).push({ name: parts[i + 1], value: parts[i + 2] });
+  }
+  return map;
+}
+
 // ---------- .gitattributes: one path in or out of LFS ----------
 
 // Lines GitGood (or anyone) wrote for exactly this path, whatever attributes they carry.
@@ -162,6 +186,6 @@ function withLfsLine(text, relPath, on) {
 
 module.exports = {
   textFacts, convertEol, setUtf8Bom, bomOf,
-  parseIndexEntry, parseLsFilesTags, parseCheckAttr,
+  parseIndexEntry, parseLsFilesTags, parseCheckAttr, parseIndexEntries, parseCheckAttrMany,
   linesForPath, removePathLines, appendPathLine, withLfsLine, lfsLineFor, LFS_ATTRS, LFS_TRACK_HEADER,
 };

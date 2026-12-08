@@ -2588,6 +2588,13 @@ body.uinsp-scrubbing, body.uinsp-scrubbing * { cursor: ew-resize !important; use
 .uinsp-btnrow { display: flex; align-items: center; gap: 8px; padding: 4px 8px 2px 18px; color: var(--u-dim); font-size: 11px; }
 .uinsp-loading { padding: 12px; color: var(--u-dim); }
 .uinsp-empty { padding: 4px 18px; color: var(--u-dim); font-style: italic; }
+/* Several files (multi-object editing): one header per object, "—" where the files differ */
+.uinsp-objhead { display: flex; align-items: center; gap: 6px; padding: 6px 8px 3px; color: var(--u-hi); font-weight: 600; border-top: 1px solid var(--u-line); }
+.uinsp-objhead svg { width: 14px; height: 14px; }
+.uinsp .uinsp-in::placeholder { color: var(--u-dim); opacity: 1; }
+.uinsp-multiico { position: relative; }
+.uinsp-multiico::after { content: ""; position: absolute; inset: 4px -4px -4px 4px; border: 1px solid var(--u-dim); border-radius: 2px; z-index: -1; }
+.fp-narrow .uinsp-btn { min-width: 64px; }
 
 /* Hierarchy | Inspector, each scrolling on its own like two docked windows. */
 .uinsp-split { display: grid; grid-template-columns: minmax(180px, 32%) 1fr; height: min(70vh, 680px); border-bottom: 1px solid var(--u-line); }
@@ -2715,7 +2722,7 @@ details[open] > summary > .uinsp-farrow::before { transform: rotate(90deg); }
   content: ''; width: 7px; height: 4px; margin-top: -2px;
   border-left: 2px solid var(--u-hi); border-bottom: 2px solid var(--u-hi); transform: rotate(-45deg);
 }
-.uinsp .utex-in[type=checkbox]:indeterminate::after { content: ''; width: 8px; height: 2px; background: var(--u-hi); }
+.uinsp-check:indeterminate::after, .uinsp .utex-in[type=checkbox]:indeterminate::after { content: ''; width: 8px; height: 2px; background: var(--u-hi); }
 .uinsp-check:disabled { cursor: help; }
 .uinsp-vec, .uinsp-color { display: flex; align-items: center; gap: 4px; flex: 1; min-width: 0; }
 .uinsp-vpart { display: flex; align-items: center; flex: 1; min-width: 0; }

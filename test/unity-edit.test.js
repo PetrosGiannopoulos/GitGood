@@ -5,7 +5,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 
-const { encodeYamlScalar, setUnityValues, objectDocs, multiAssetRows } = require('../src/main/lib/unity-edit');
+const { encodeYamlScalar, setUnityValues, objectDocs, multiAssetRows, multiAllProps, metaComponents } = require('../src/main/lib/unity-edit');
 const { parseUnityYaml, decodeYamlScalar } = require('../src/main/lib/smart-diff');
 const { applyTextureChanges, parseTextureImport } = require('../src/main/lib/texture-import');
 
@@ -220,6 +220,90 @@ test('prefabs match by path below their root, whatever the root is called', () =
     ['Tree.prefab', '2', '{x: 2, y: 2, z: 2}'],
     ['Rock.prefab', '2', '{x: 1, y: 1, z: 1}'],
   ]);
+});
+
+// ---------- ⚙ Properties with several files selected (every shared property) ----------
+
+test('multi Properties: every property the files share, changed or not, each file its own key', () => {
+  const files = [
+    { path: 'A.mat', docs: parseUnityYaml(mat('A', 0, 1, 0.5)) },
+    { path: 'B.mat', docs: parseUnityYaml(mat('B', 1, 0, 0.5)) },
+  ];
+  const { groups, ambiguous } = multiAllProps(files);
+  assert.strictEqual(ambiguous, 0);
+  assert.strictEqual(groups.length, 1);
+  const rows = new Map(groups[0].rows.map(r => [r.prop, r]));
+  // Nothing changed against HEAD here, and yet everything is listed — the inspector, not a diff.
+  assert.deepStrictEqual([...rows.keys()].sort(), ['m_Name', 'm_SavedProperties.m_Floats._Glossiness', 'm_SavedProperties.m_Floats._Metallic']);
+  // Matched by name, so each file is written at its own list index.
+  assert.deepStrictEqual(rows.get('m_SavedProperties.m_Floats._Metallic').entries.map(e => [e.path, e.prop, e.value]), [
+    ['A.mat', 'm_SavedProperties.m_Floats[0]._Metallic', '1'],
+    ['B.mat', 'm_SavedProperties.m_Floats[1]._Metallic', '0'],
+  ]);
+});
+
+test('multi Properties: prefabs match below their root; bookkeeping lists are left out', () => {
+  const files = [
+    { path: 'Tree.prefab', docs: parseUnityYaml(prefab('Tree', 2)) },
+    { path: 'Rock.prefab', docs: parseUnityYaml(prefab('Rock', 1)) },
+  ];
+  const { groups } = multiAllProps(files);
+  // The first file's hierarchy order, components in Unity's order.
+  assert.deepStrictEqual(groups.map(g => g.object + '|' + g.component),
+    ['(root)|GameObject', '(root)|Transform', 'Mesh|GameObject', 'Mesh|Transform']);
+  const t = groups[1].rows.find(r => r.prop === 'm_LocalScale');
+  assert.deepStrictEqual(t.entries.map(e => [e.path, e.doc, e.value]),
+    [['Tree.prefab', '2', '{x: 2, y: 2, z: 2}'], ['Rock.prefab', '2', '{x: 1, y: 1, z: 1}']]);
+  assert.ok(!groups.some(g => g.rows.some(r => /^m_(Children|Component)/.test(r.prop))));
+});
+
+test('multi Properties: a property or object only some files have is not shown', () => {
+  const extra = prefab('Rock', 1).replace('  m_Father: {fileID: 2}\n', '  m_Father: {fileID: 2}\n  m_ConstrainProportionsScale: 1\n');
+  const files = [
+    { path: 'Tree.prefab', docs: parseUnityYaml(prefab('Tree', 1)) },
+    { path: 'Rock.prefab', docs: parseUnityYaml(extra) },
+    { path: 'Bare.prefab', docs: parseUnityYaml(HEAD + '--- !u!1 &1\nGameObject:\n  m_Component:\n  - component: {fileID: 2}\n  m_Name: Bare\n' +
+      '--- !u!4 &2\nTransform:\n  m_GameObject: {fileID: 1}\n  m_LocalScale: {x: 1, y: 1, z: 1}\n  m_Father: {fileID: 0}\n') },
+  ];
+  const { groups } = multiAllProps(files);
+  // Only the root is in all three (Bare has no Mesh child); Rock's extra property never shows.
+  assert.deepStrictEqual(groups.map(g => g.object + '|' + g.component), ['(root)|GameObject', '(root)|Transform']);
+  assert.ok(!multiAllProps(files.slice(0, 2)).groups.some(g => g.rows.some(r => r.prop === 'm_ConstrainProportionsScale')));
+});
+
+test('multi Properties: a name that means two objects in one file is skipped, not guessed', () => {
+  const twins = prefab('Tree', 1) + `--- !u!1 &5
+GameObject:
+  m_Component:
+  - component: {fileID: 6}
+  m_Name: Mesh
+--- !u!4 &6
+Transform:
+  m_GameObject: {fileID: 5}
+  m_LocalScale: {x: 3, y: 3, z: 3}
+  m_Father: {fileID: 2}
+`;
+  const { groups, ambiguous } = multiAllProps([
+    { path: 'Tree.prefab', docs: parseUnityYaml(twins) },
+    { path: 'Rock.prefab', docs: parseUnityYaml(prefab('Rock', 1)) },
+  ]);
+  assert.ok(ambiguous > 0);
+  assert.ok(!groups.some(g => g.object === 'Mesh'));
+});
+
+test('multi Properties: .meta files match key by key, whole file (doc "")', () => {
+  const meta = (guid, order) => `fileFormatVersion: 2
+guid: ${guid}
+MonoImporter:
+  executionOrder: ${order}
+  icon: {instanceID: 0}
+`;
+  const a = metaComponents(meta('11111111111111111111111111111111', 0));
+  const b = metaComponents(meta('22222222222222222222222222222222', 100));
+  const { groups } = multiAllProps([{ path: 'A.cs.meta', meta: a }, { path: 'B.cs.meta', meta: b }]);
+  const rows = groups.flatMap(g => g.rows);
+  const order = rows.find(r => /executionOrder$/.test(r.prop));
+  assert.deepStrictEqual(order.entries.map(e => [e.path, e.doc, e.value]), [['A.cs.meta', '', '0'], ['B.cs.meta', '', '100']]);
 });
 
 // ---------- texture import settings ----------

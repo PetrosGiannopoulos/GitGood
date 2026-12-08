@@ -14,7 +14,7 @@ const { templateList: gitignoreTemplateList, buildGitignore, findUnityProjects }
 const { FORGE_PAGE_SIZE, forgePageInfo } = require('./lib/forge-paging');
 const { smartKind, parseLfsPointer, parseUnityYaml, referencedGuids, changedValueGuids, diffUnity, hierarchyNodeOf } = require('./lib/smart-diff');
 const { parseTextureImport, diffTextureImport, applyTextureChanges } = require('./lib/texture-import');
-const { setUnityValues, objectDocs, docLabel, multiAssetRows, hasDocs, fileObjectList, metaComponents } = require('./lib/unity-edit');
+const { setUnityValues, objectDocs, docLabel, multiAssetRows, multiAllProps, hasDocs, fileObjectList, metaComponents } = require('./lib/unity-edit');
 const fprops = require('./lib/file-props');
 const { mergeUnityYaml } = require('./lib/unity-merge');
 const { lfsOptOutPattern, appendLfsOptOuts } = require('./lib/lfs-optout');
@@ -6578,6 +6578,38 @@ ipcMain.handle('unity:multiAssets', wrap(async (_, { paths }) => {
   return Object.assign(res, { errors, assetPaths, skipped: Math.max(0, (paths || []).length - list.length) });
 }));
 
+// ⚙ Properties with several files of one kind selected: every property they all share, changed
+// or not, with each file's value (lib/unity-edit.js multiAllProps) — Unity's multi-object
+// editing. Scenes/prefabs/assets are matched by object path + component, .meta files by key.
+const MULTI_PROPS_MAX_BYTES = 96 * 1024 * 1024;
+ipcMain.handle('unity:multiProps', wrap(async (_, { paths }) => {
+  ensureGit();
+  const files = [], errors = [];
+  const list = (paths || []).slice(0, MULTI_ASSET_MAX_FILES);
+  // Reading is synchronous, so the whole selection is held to a byte budget: past it, the
+  // rest are listed as left out rather than stalling every other IPC call behind them.
+  let budget = MULTI_PROPS_MAX_BYTES;
+  for (const p of list) {
+    try {
+      let size = 0;
+      try { size = fs.statSync(worktreeFile(p)).size; } catch (e) {}
+      if (files.length && size > budget) { errors.push({ path: p, error: 'Left out — the selection is too large to read at once' }); continue; }
+      budget -= size;
+      const { text } = readWorktreeUnityText(p);
+      files.push(hasDocs(text) ? { path: p, docs: parseUnityYaml(text) } : { path: p, meta: metaComponents(text, OBJECT_PROPS_MAX) });
+    } catch (e) { errors.push({ path: p, error: e.message }); }
+  }
+  // A selection mixing .meta files and assets has nothing in common to show.
+  const kinds = new Set(files.map(f => (f.meta ? 'meta' : 'docs')));
+  if (kinds.size > 1) throw new Error('These files are not of one kind');
+  const refGuids = [...new Set(files.flatMap(f => (f.docs ? referencedGuids(f.docs) : [])))];
+  const guidPaths = withPackageGuids(await resolveGuids(refGuids), refGuids);
+  const res = multiAllProps(files, { guidPaths });
+  const values = res.groups.flatMap(g => g.rows.flatMap(r => r.entries.map(e => e.value)));
+  const { assetPaths } = await unityValueNames(new Map(), values, guidPaths);
+  return Object.assign(res, { files: files.map(f => f.path), errors, assetPaths, skipped: Math.max(0, (paths || []).length - list.length) });
+}));
+
 // Every object in one working-tree Unity file — changed or not — for the ⚙ Properties view.
 // Only the list crosses IPC; an object's properties are read when it is expanded
 // (unity:objectProps), since a scene can hold tens of thousands of them.
@@ -6664,6 +6696,72 @@ async function filePropsOf(relPath) {
 }
 
 ipcMain.handle('file:properties', wrap(async (_, { path: relPath }) => filePropsOf(relPath)));
+
+// The same facts for many files at once (⚙ Properties with several selected). filePropsOf is
+// nine git calls and an 8 MB synchronous read per file: for a 200-file selection that queued
+// 1800 git processes behind simple-git's five slots and blocked the main process, so every
+// diff, status and discard after it waited (measured: status 0.16 s → 14 s). Here the index,
+// the flags and the attributes are one call each for the whole list (chunked under the
+// command-line cap), the config is read once, and each file is sampled asynchronously.
+const FILE_MULTI_SAMPLE = 256 * 1024;
+ipcMain.handle('file:propertiesMany', wrap(async (_, { paths }) => {
+  const g = ensureGit();
+  const list = [...new Set((paths || []).filter(p => typeof p === 'string' && p))].slice(0, 2000);
+  const stage = [], tags = [], attrs = [];
+  await forEachPathChunk(list.map(litPath), async (chunk) => {
+    stage.push(await g.raw(['ls-files', '-s', '-z', '--', ...chunk]).catch(() => ''));
+    tags.push(await g.raw(['ls-files', '-v', '-z', '--', ...chunk]).catch(() => ''));
+  });
+  // check-attr takes plain paths, not pathspecs.
+  await forEachPathChunk(list, async (chunk) => {
+    attrs.push(await g.raw(['check-attr', '-z', '-a', '--', ...chunk]).catch(() => ''));
+  });
+  const index = fprops.parseIndexEntries(stage.join('\0'));
+  const flags = new Map(fprops.parseLsFilesTags(tags.join('\0')).map(t => [t.path, t]));
+  const attrMap = fprops.parseCheckAttrMany(attrs.join('\0'));
+  const lfsInstalled = !!(await gitConfigValue('filter.lfs.clean'));
+  const one = async (relPath) => {
+    const full = worktreeFile(relPath);
+    const out = { path: relPath, exists: false };
+    let st = null;
+    try { st = await fs.promises.lstat(full); } catch (e) {}
+    if (st) {
+      out.exists = true;
+      out.isDir = st.isDirectory();
+      out.size = st.size;
+      out.readOnly = !(st.mode & 0o200);
+    }
+    if (st && st.isFile()) {
+      const n = Math.min(st.size, FILE_MULTI_SAMPLE);
+      const buf = Buffer.alloc(n);
+      const fh = await fs.promises.open(full, 'r');
+      try { await fh.read(buf, 0, n, 0); } finally { await fh.close(); }
+      out.text = fprops.textFacts(buf);
+      out.text.sampled = st.size > n;
+      out.text.editable = st.size <= FILE_TEXT_EDIT_MAX;
+      out.lfsPointer = st.size <= 1024 ? parseLfsPointer(buf.toString('utf8')) : null;
+    }
+    out.index = index.get(relPath) || null;
+    const t = flags.get(relPath);
+    out.assumeUnchanged = !!(t && t.assumeUnchanged);
+    out.skipWorktree = !!(t && t.skipWorktree);
+    const a = (attrMap.get(relPath) || []).find(x => x.name === 'filter');
+    out.lfs = !!(a && a.value === 'lfs');
+    out.lfsInstalled = lfsInstalled;
+    out.unity = { metaPath: !/\.meta$/i.test(relPath) && st && fs.existsSync(full + '.meta') ? relPath + '.meta' : null };
+    return out;
+  };
+  // A few files at a time: enough to overlap the disk, never a few hundred open handles.
+  const res = new Array(list.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(16, list.length) }, async () => {
+    while (next < list.length) {
+      const i = next++;
+      try { res[i] = await one(list[i]); } catch (e) { res[i] = { path: list[i], exists: false, error: e.message }; }
+    }
+  }));
+  return res;
+}));
 
 // Rewrite a working-tree file's bytes, keeping its permissions (a rename would not).
 function writeWorktreeBytes(full, buf) {

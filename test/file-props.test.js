@@ -59,6 +59,20 @@ test('git output: index mode, ls-files -v tags, check-attr -z', () => {
     [{ name: 'filter', value: 'lfs' }, { name: 'text', value: 'unset' }]);
 });
 
+test('git output for many paths at once: one call answers every selected file', () => {
+  // A conflicted path has three stages; the first is kept. A path with a tab-free space is fine.
+  // (\x00, not \0: "\0100755" would read as an octal escape)
+  const idx = fp.parseIndexEntries('100644 aa 0\ta b.cs\x00100755 bb 1\tc.sh\x00100644 cc 2\tc.sh\x00160000 dd 0\tsub\x00');
+  assert.deepStrictEqual([...idx.keys()], ['a b.cs', 'c.sh', 'sub']);
+  assert.strictEqual(idx.get('c.sh').executable, true);
+  assert.strictEqual(idx.get('sub').gitlink, true);
+  assert.strictEqual(fp.parseIndexEntries('').size, 0);
+  const attrs = fp.parseCheckAttrMany('a.png\0filter\0lfs\0a.png\0diff\0lfs\0b.cs\0text\0auto\0');
+  assert.deepStrictEqual(attrs.get('a.png'), [{ name: 'filter', value: 'lfs' }, { name: 'diff', value: 'lfs' }]);
+  assert.deepStrictEqual(attrs.get('b.cs'), [{ name: 'text', value: 'auto' }]);
+  assert.strictEqual(attrs.has('c.txt'), false);
+});
+
 test('.gitattributes: one path in or out of LFS, the neighbour with a similar name untouched', () => {
   const path = 'Assets/Art/[Big] tree.psd';
   const pat = '/Assets/Art/\\[Big\\][[:space:]]tree.psd';
