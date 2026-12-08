@@ -147,7 +147,8 @@ test('strings are quoted the way Unity writes them, and read back the same', () 
 test('objectDocs lists a GameObject and its components, with every property', () => {
   const docs = parseUnityYaml(scene);
   const comps = objectDocs(docs, '100', { aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: 'Assets/Scripts/Mover.cs' });
-  assert.deepStrictEqual(comps.map(c => c.type), ['GameObject', 'Mover', 'Transform']);
+  // Unity's order: the GameObject's m_Component list (only the Transform is listed here), then the rest.
+  assert.deepStrictEqual(comps.map(c => c.type), ['GameObject', 'Transform', 'Mover']);
   const mover = comps.find(c => c.type === 'Mover');
   assert.ok(mover.props.some(([k, v]) => k === 'speed' && v === '5'));
   // Bookkeeping lists are not offered for editing.

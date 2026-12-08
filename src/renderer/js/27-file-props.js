@@ -5,27 +5,43 @@
 // that changes it. Main half: file:* and unity:fileObjects in main.js; pure half
 // lib/file-props.js.
 //
+// It is drawn as Unity's own editor windows (`.uinsp`, Unity's dark skin, its light skin on a
+// light theme): a Hierarchy of every object in a scene/prefab, and an Inspector — the selected
+// object's header (active, name, static, tag, layer) and its components as foldouts, each
+// property a live field as Unity draws it: vectors as X/Y/Z, colours as a swatch, bools as a
+// tick, references as an object field, numbers that can be dragged by their label. A texture
+// gets Unity's import settings form (26-unity-edit.js mountTextureEditor). The file's own
+// properties follow as three more components:
+//
 //   - File: size, modified, read-only, the executable bit (an index mode, so it is staged);
 //   - Content: encoding / byte-order mark and line endings, with what git will do to them;
 //   - Git: LFS (a root .gitattributes line for this one path), assume-unchanged and
 //     skip-worktree (both hide the file from Changes — the dialog behind "Hidden files…" is
-//     the only way back), and every attribute check-attr reports;
-//   - Unity: every object in a scene/prefab/asset, changed or not, each expandable into all
-//     of its properties; and a .meta — the file's own, or the selected asset's — read whole.
+//     the only way back), and every attribute check-attr reports.
 //
 // Every property is the *working-tree* file's, whichever section of Changes it was picked in.
-// Unity values are written by 26-unity-edit.js (unityLoadAllProps + the delegated
-// [data-uedit] editor), so they keep its rules: one line rewritten, refused if changed on disk.
+// Unity values are written through 26-unity-edit.js (ueditWrite → unity:setValues), so they
+// keep its rules: one line rewritten, refused if the value changed on disk since it was shown.
+// A field being typed in, dragged or saved carries `uedit-open`/`uedit-saving`, which is what
+// unityEditBusy (and so the watcher) looks for before redrawing anything.
+//
+// ⚙ Debug (Unity's Debug inspector) shows what Unity's normal inspector hides — hide flags,
+// prefab links, the stored quaternion — under their serialized names.
 
-const fileProps = { on: false, memo: new Map(), last: null };
-const FP_ROWS = 200;
+const fileProps = { on: false, debug: false, memo: new Map(), last: null };
+const FP_ROWS = 300;
 
 function filePropsWanted() { return fileProps.on; }
 
+// Per path (a .meta drawn inside its asset's view has its own): the selected object, the
+// expanded hierarchy rows, the folded components and properties, the filters.
 function filePropsMemo(path) {
   if (!fileProps.memo.has(path)) {
     if (fileProps.memo.size > 40) fileProps.memo.delete(fileProps.memo.keys().next().value);
-    fileProps.memo.set(path, { open: new Set(), filter: '', limit: FP_ROWS, metaOpen: null });
+    fileProps.memo.set(path, {
+      selected: null, expanded: null, filter: '', limit: FP_ROWS, metaOpen: null,
+      folds: new Map(), closed: new Set(), propFilter: '',
+    });
   }
   return fileProps.memo.get(path);
 }
@@ -58,14 +74,63 @@ function showFileProperties(path, staged) {
   selectFile(path, staged);
 }
 
-// ---------- Drawing ----------
+// ---------- Unity's look: names, icons, rows ----------
 
 const fpAttr = (s) => escapeHtml(String(s)).replace(/"/g, '&quot;');
-const fpRow = (label, value, title) =>
-  `<div class="fp-row"${title ? ` title="${fpAttr(title)}"` : ''}><span class="fp-label">${label}</span><span class="fp-val">${value}</span></div>`;
+
+// Unity's ObjectNames.NicifyVariableName: m_LocalPosition → Local Position, _MainTex →
+// Main Tex, kMaxCount → Max Count, UVScale → UV Scale.
+function uinspNice(s) {
+  s = String(s).replace(/^m_/, '').replace(/^_+/, '').replace(/^k([A-Z])/, '$1');
+  s = s.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+// A small glyph per component kind, standing in for Unity's icons.
+const UINSP_ICONS = [
+  [/Importer$/, '⚙'], [/^RectTransform$/, '⬚'], [/Transform$/, '✥'], [/^Camera$/, '◉'], [/Light/, '☀'], [/^MeshFilter$/, '△'],
+  [/Renderer$/, '▦'], [/Collider/, '▢'], [/^Rigidbody/, '●'], [/Joint/, '⚯'], [/^Audio/, '♪'], [/^Anim/, '▶'],
+  [/^Canvas/, '▭'], [/^(Image|RawImage|SpriteRenderer)$/, '▣'], [/Text/, 'T'], [/Particle/, '✦'],
+  [/^Prefab/, '⬢'], [/^NavMesh/, '⌗'], [/^(Material)$/, '◍'], [/^Terrain/, '⛰'],
+  [/^(RenderSettings|LightmapSettings|NavMeshSettings|OcclusionCullingSettings)$/, '⚙'],
+];
+const uinspIcon = (type, script) => (script ? '#' : (UINSP_ICONS.find(([re]) => re.test(type)) || [0, '◆'])[1]);
+
+// What the asset header calls the file.
+function uinspAssetKind(path) {
+  const ext = fileExt(path);
+  if (ext === 'meta') return ['⚙', 'Meta file (import settings)'];
+  if (ext === 'unity') return ['◭', 'Scene'];
+  if (ext === 'prefab') return ['⬢', 'Prefab'];
+  if (ext === 'cs') return ['#', 'C# Script'];
+  if (ext === 'mat') return ['◍', 'Material'];
+  if (ext === 'asset') return ['◈', 'Asset'];
+  if (ext === 'anim') return ['▶', 'Animation Clip'];
+  if (ext === 'controller') return ['▶', 'Animator Controller'];
+  if (ext === 'shader' || ext === 'hlsl' || ext === 'cginc') return ['◐', 'Shader'];
+  if (isImagePath(path)) return ['▨', 'Texture'];
+  if (/^(fbx|obj|blend|dae|3ds|max)$/.test(ext)) return ['△', 'Model'];
+  if (/^(wav|mp3|ogg|aif|aiff|flac)$/.test(ext)) return ['♪', 'Audio Clip'];
+  if (SMART_UNITY_EXT.has(ext)) return ['◈', 'Unity asset'];
+  return ['▤', ext ? ext.toUpperCase() + ' file' : 'File'];
+}
+
+const uinspRow = (label, value, { depth = 0, title, search, scrub, cls } = {}) =>
+  `<div class="uinsp-row${cls ? ' ' + cls : ''}" style="--d:${depth}"${search != null ? ` data-search="${fpAttr(search)}"` : ''}>` +
+  `<span class="uinsp-label${scrub ? ' scrub' : ''}"${scrub ? ' data-scrub="1"' : ''}${title ? ` title="${fpAttr(title)}"` : ''}>${label}</span>` +
+  `<span class="uinsp-val">${value}</span></div>`;
+
+const uinspComp = (key, icon, name, body, { closed, head = '', cls = '' } = {}) =>
+  `<details class="uinsp-comp${cls ? ' ' + cls : ''}" data-ckey="${fpAttr(key)}"${closed ? '' : ' open'}>` +
+  `<summary class="uinsp-chead"><span class="uinsp-farrow"></span><span class="uinsp-cico">${icon}</span>${head}` +
+  `<span class="uinsp-cname">${name}</span></summary><div class="uinsp-body">${body}</div></details>`;
+
+const uinspHelp = (html) => `<div class="uinsp-help"><span class="uinsp-help-ico">ⓘ</span><span>${html}</span></div>`;
+
+// ---------- The file's own properties, as components ----------
+
 const fpCheck = (prop, checked, { disabled, why } = {}) =>
-  `<label class="fp-check"${why ? ` title="${fpAttr(why)}"` : ''}><input type="checkbox" data-fprop="${prop}"${checked ? ' checked' : ''}${disabled ? ' disabled' : ''}>` +
-  `<span>${checked ? 'Yes' : 'No'}</span></label>`;
+  `<input type="checkbox" class="uinsp-check" data-fprop="${prop}"${checked ? ' checked' : ''}${disabled ? ' disabled' : ''}${why ? ` title="${fpAttr(why)}"` : ''}>`;
 
 function fpStatusOf(path, staged) {
   const f = ((staged ? state.stagedFiles : state.unstagedFiles) || []).find(x => x.path === path);
@@ -89,22 +154,24 @@ function fpEolStory(p) {
 }
 
 function fpFileSectionsHtml(p, staged) {
+  const memo = filePropsMemo(p.path);
   const status = fpStatusOf(p.path, staged);
   const t = p.text;
   const tracked = !!p.index;
   const notTracked = 'Not tracked yet — stage the file first; git keeps this in the index';
   const type = !p.exists ? '<span class="fp-warn">Not on disk</span>' : p.symlink ? 'Symbolic link' : p.isDir ? 'Folder' : 'File';
+  const ro = (html) => `<span class="uinsp-static">${html}</span>`;
 
-  const file = `<section class="fp-sec"><div class="umulti-sec-title">File</div><div class="fp-grid">` +
-    fpRow('Location', `<code class="fp-path">${escapeHtml(p.path)}</code>`) +
-    fpRow('Type', type) +
-    (p.exists && !p.isDir ? fpRow('Size', `${formatBytes(p.size)} <span class="fp-dim">(${Number(p.size).toLocaleString()} bytes)</span>`) : '') +
-    (p.exists ? fpRow('Modified', escapeHtml(new Date(p.mtime).toLocaleString())) : '') +
-    (p.exists && !p.isDir ? fpRow('Read-only', fpCheck('readOnly', p.readOnly), 'The file system\'s read-only flag. Unity and editors cannot save over a read-only file.') : '') +
-    fpRow('Executable', fpCheck('executable', !!(p.index && p.index.executable),
+  const file = uinspComp('fp|file', '▤', 'File',
+    uinspRow('Location', `<code class="fp-path">${escapeHtml(p.path)}</code>`) +
+    uinspRow('Type', ro(type)) +
+    (p.exists && !p.isDir ? uinspRow('Size', ro(`${formatBytes(p.size)} <span class="fp-dim">(${Number(p.size).toLocaleString()} bytes)</span>`)) : '') +
+    (p.exists ? uinspRow('Modified', ro(escapeHtml(new Date(p.mtime).toLocaleString()))) : '') +
+    (p.exists && !p.isDir ? uinspRow('Read-only', fpCheck('readOnly', p.readOnly), { title: 'The file system\'s read-only flag. Unity and editors cannot save over a read-only file.' }) : '') +
+    uinspRow('Executable', fpCheck('executable', !!(p.index && p.index.executable),
       { disabled: !tracked || (p.index && (p.index.symlink || p.index.gitlink)), why: !tracked ? notTracked : 'The mode git records (100755). Changing it stages a mode change.' }) +
-      (p.head && p.index && p.head.executable !== p.index.executable ? ` <span class="fp-dim">(was ${p.head.executable ? 'executable' : 'not executable'} in HEAD)</span>` : '')) +
-    `</div></section>`;
+      (p.head && p.index && p.head.executable !== p.index.executable ? ` <span class="fp-dim">(was ${p.head.executable ? 'executable' : 'not executable'} in HEAD)</span>` : '')),
+    { closed: memo.closed.has('fp|file') });
 
   let content = '';
   if (t) {
@@ -114,67 +181,86 @@ function fpFileSectionsHtml(p, staged) {
       : !t.editable ? 'Too large to rewrite here' : t.wide ? 'Only UTF-8 and ASCII files are rewritten here' : '';
     const counts = [t.crlf && `${t.crlf.toLocaleString()} CRLF`, t.lf && `${t.lf.toLocaleString()} LF`, t.cr && `${t.cr.toLocaleString()} CR`].filter(Boolean).join(' · ');
     const eolSel = textOk && t.eol !== 'none'
-      ? `<select class="fp-in" data-fprop="eol">` +
+      ? `<select class="uinsp-pop" data-fprop="eol">` +
           (['lf', 'crlf'].includes(t.eol) ? '' : `<option value="" selected disabled>${FP_EOL[t.eol]}</option>`) +
           ['lf', 'crlf'].map(k => `<option value="${k}"${t.eol === k ? ' selected' : ''}>${t.eol === k ? FP_EOL[k] : 'Convert to ' + FP_EOL[k]}</option>`).join('') +
         `</select>`
-      : escapeHtml(FP_EOL[t.eol] || t.eol);
-    content = `<section class="fp-sec"><div class="umulti-sec-title">Content</div><div class="fp-grid">` +
-      fpRow('Encoding', escapeHtml(enc) + (p.lfsPointer ? ` <span class="fp-warn">— an LFS pointer on disk (content never downloaded)</span>` : '')) +
-      (!t.binary && !t.wide ? fpRow('Byte-order mark', fpCheck('bom', t.bom === 'utf8', { disabled: !textOk, why: why || 'A UTF-8 BOM (EF BB BF) at the start of the file. Visual Studio writes one; most tools do not need it.' })) : '') +
-      (!t.binary && !t.wide ? fpRow('Line endings', eolSel + (counts ? ` <span class="fp-dim">${counts}${t.sampled ? ' (first 8 MB)' : ''}</span>` : ''), why) : '') +
-      (!t.binary && !t.wide && t.eol !== 'none' ? fpRow('Final newline', t.finalNewline ? 'Yes' : 'No') : '') +
-      (!t.binary && !t.wide ? `<div class="fp-story">${fpEolStory(p)}</div>` : '') +
-      `</div></section>`;
+      : ro(escapeHtml(FP_EOL[t.eol] || t.eol));
+    content = uinspComp('fp|content', '¶', 'Content',
+      uinspRow('Encoding', ro(escapeHtml(enc) + (p.lfsPointer ? ` <span class="fp-warn">— an LFS pointer on disk (content never downloaded)</span>` : ''))) +
+      (!t.binary && !t.wide ? uinspRow('Byte-order mark', fpCheck('bom', t.bom === 'utf8', { disabled: !textOk, why: why || 'A UTF-8 BOM (EF BB BF) at the start of the file. Visual Studio writes one; most tools do not need it.' })) : '') +
+      (!t.binary && !t.wide ? uinspRow('Line endings', eolSel + (counts ? ` <span class="fp-dim">${counts}${t.sampled ? ' (first 8 MB)' : ''}</span>` : ''), { title: why }) : '') +
+      (!t.binary && !t.wide && t.eol !== 'none' ? uinspRow('Final newline', ro(t.finalNewline ? 'Yes' : 'No')) : '') +
+      (!t.binary && !t.wide ? uinspHelp(fpEolStory(p)) : ''),
+      { closed: memo.closed.has('fp|content') });
   }
 
   const lfsWhy = !p.lfsInstalled && !p.lfs ? 'Git LFS is not installed (git lfs install)'
     : 'Adds (or removes) a line for exactly this path in the root .gitattributes';
   const attrs = (p.attrs || []).map(a =>
     `<span class="fp-attr">${escapeHtml(a.value === 'set' ? a.name : a.value === 'unset' ? '-' + a.name : `${a.name}=${a.value}`)}</span>`).join('');
-  const git = `<section class="fp-sec"><div class="umulti-sec-title">Git</div><div class="fp-grid">` +
-    fpRow('Status', status ? `<span class="sdu-chip">${escapeHtml(status)}</span> <span class="fp-dim">${staged ? 'staged' : 'not staged'}</span>` : '<span class="fp-dim">—</span>') +
-    fpRow('Mode', p.index ? `<code>${p.index.mode}</code>${p.head && p.head.mode !== p.index.mode ? ` <span class="fp-dim">(HEAD <code>${p.head.mode}</code>)</span>` : ''}` : '<span class="fp-dim">not in the index</span>') +
-    fpRow('Stored in Git LFS', fpCheck('lfs', p.lfs, { disabled: !p.lfsInstalled && !p.lfs, why: lfsWhy }) +
+  const git = uinspComp('fp|git', '⎇', 'Git',
+    uinspRow('Status', status ? `<span class="fp-chip">${escapeHtml(status)}</span> <span class="fp-dim">${staged ? 'staged' : 'not staged'}</span>` : ro('<span class="fp-dim">—</span>')) +
+    uinspRow('Mode', p.index ? ro(`<code>${p.index.mode}</code>${p.head && p.head.mode !== p.index.mode ? ` <span class="fp-dim">(HEAD <code>${p.head.mode}</code>)</span>` : ''}`) : ro('<span class="fp-dim">not in the index</span>')) +
+    uinspRow('Stored in Git LFS', fpCheck('lfs', p.lfs, { disabled: !p.lfsInstalled && !p.lfs, why: lfsWhy }) +
       (p.lfsLines && p.lfsLines.length ? ` <span class="fp-dim" title="${fpAttr(p.lfsLines.join('\n'))}">(own line in .gitattributes)</span>` : '')) +
-    fpRow('Assume unchanged', fpCheck('assumeUnchanged', p.assumeUnchanged, { disabled: !tracked, why: tracked ? 'git stops checking this file for changes — it leaves the Changes list' : notTracked })) +
-    fpRow('Skip worktree', fpCheck('skipWorktree', p.skipWorktree, { disabled: !tracked, why: tracked ? 'git keeps its own copy and ignores yours, even on pull — it leaves the Changes list' : notTracked })) +
-    fpRow('Attributes', attrs || '<span class="fp-dim">none</span>', 'Everything .gitattributes says about this path (git check-attr -a)') +
-    `<div class="fp-story"><button type="button" class="mini-btn" data-fp-hidden="1">⊘ Files hidden from Changes…</button></div>` +
-    `</div></section>`;
+    uinspRow('Assume unchanged', fpCheck('assumeUnchanged', p.assumeUnchanged, { disabled: !tracked, why: tracked ? 'git stops checking this file for changes — it leaves the Changes list' : notTracked })) +
+    uinspRow('Skip worktree', fpCheck('skipWorktree', p.skipWorktree, { disabled: !tracked, why: tracked ? 'git keeps its own copy and ignores yours, even on pull — it leaves the Changes list' : notTracked })) +
+    uinspRow('Attributes', attrs ? `<span class="fp-attrs">${attrs}</span>` : ro('<span class="fp-dim">none</span>'), { title: 'Everything .gitattributes says about this path (git check-attr -a)' }) +
+    `<div class="uinsp-btnrow"><button type="button" class="uinsp-btn" data-fp-hidden="1">Files hidden from Changes…</button></div>`,
+    { closed: memo.closed.has('fp|git') });
   return file + content + git;
+}
+
+// ---------- The panel ----------
+
+// The texture an import-settings form is for: the image itself, or the image a .meta belongs to.
+function fpTextureOf(p) {
+  const u = p.unity || {};
+  if (u.metaPath && isImagePath(p.path)) return p.path;
+  if (u.meta && isImagePath(p.path.slice(0, -5))) return p.path.slice(0, -5);
+  return null;
 }
 
 function fpUnityHtml(p) {
   const u = p.unity || {};
-  if (!u.yaml && !u.metaPath) return '';
+  const memo = filePropsMemo(p.path);
   let html = '';
-  if (u.yaml && !u.meta) {
-    html += `<section class="fp-sec fp-unity"><div class="umulti-sec-title">Unity — every object in this file</div>` +
-      `<div class="fp-objs" data-path="${fpAttr(p.path)}"><div class="smartdiff-load"><span class="loading"></span> Reading the file…</div></div></section>`;
+  const tex = fpTextureOf(p);
+  if (tex) {
+    html += uinspComp('fp|import', '▨', `Import Settings <span class="uinsp-cdim">${escapeHtml(tex.split('/').pop())}</span>`,
+      `<div class="fp-tex-host" data-tex="${fpAttr(tex)}"></div>`, { closed: memo.closed.has('fp|import'), cls: 'fp-import' });
   }
-  if (u.meta) {
-    html += `<section class="fp-sec fp-unity"><div class="umulti-sec-title">Unity — import settings and identity</div>` +
-      unityAllPropsPlaceholder(p.path, '') + `</section>`;
-  }
-  if (u.metaPath) {
-    const memo = filePropsMemo(p.path);
-    const open = memo.metaOpen == null ? !u.yaml : memo.metaOpen;
-    html += `<details class="fp-sec fp-unity fp-meta"${open ? ' open' : ''}><summary class="umulti-sec-title">Unity — import settings (${escapeHtml(u.metaPath.split('/').pop())})</summary>` +
-      `<div class="fp-meta-body" data-meta="${fpAttr(u.metaPath)}"></div></details>`;
+  // The .meta itself (its importer and identity, every key) is drawn open — unless a texture's
+  // import form above already covers it; then, as for the asset's own .meta, it is folded.
+  if (u.meta && !tex) html += `<div class="fp-meta-own">${fpHostHtml(p.path, '')}</div>`;
+  const metaPath = u.metaPath || (u.meta && tex ? p.path : null);
+  if (metaPath) {
+    const open = memo.metaOpen == null ? (!u.yaml && !tex) : memo.metaOpen;
+    html += `<details class="uinsp-comp fp-meta"${open ? ' open' : ''}><summary class="uinsp-chead"><span class="uinsp-farrow"></span><span class="uinsp-cico">⚙</span>` +
+      `<span class="uinsp-cname">${tex ? 'All import properties' : 'Import Settings'} <span class="uinsp-cdim">${escapeHtml(metaPath.split('/').pop())}</span></span></summary>` +
+      `<div class="fp-meta-body" data-meta="${fpAttr(metaPath)}"></div></details>`;
   }
   return html;
 }
 
-function fpHeadHtml(p, staged) {
-  const name = p.path.split('/').pop();
-  return `<div class="umulti-head fp-head"><span class="imgu-title">⚙ Properties</span><span class="umulti-n">${escapeHtml(name)}</span>` +
-    `<span class="uedit-hint" title="Every property here is the working-tree file's. Unity notices a changed file when it next has focus.">✎ editable · working tree</span>` +
-    `<span class="fp-actions">` +
-      (p.exists ? `<button type="button" class="mini-btn" data-fp-act="reveal">⛬ Show in folder</button>` : '') +
-      (p.exists && !p.isDir ? `<button type="button" class="mini-btn" data-fp-act="open">${escapeHtml(editorMenuLabel('✎ Open in'))}</button>` : '') +
-      `<button type="button" class="mini-btn" data-fp-act="diff">◆ Diff</button>` +
+function fpToolbarHtml(p) {
+  return `<div class="uinsp-toolbar"><span class="uinsp-tab"><span class="uinsp-tab-ico">ⓘ</span>Properties</span>` +
+    `<span class="uinsp-hint" title="Every property here is the working-tree file's. Unity notices a changed file when it next has focus.">✎ working tree</span>` +
+    `<span class="uinsp-tools">` +
+      `<button type="button" class="uinsp-btn${fileProps.debug ? ' on' : ''}" data-fp-act="debug" title="Unity's Debug inspector: also show what the normal inspector hides, under serialized names">Debug</button>` +
+      (p.exists ? `<button type="button" class="uinsp-btn" data-fp-act="reveal">Show in folder</button>` : '') +
+      (p.exists && !p.isDir ? `<button type="button" class="uinsp-btn" data-fp-act="open">${escapeHtml(editorMenuLabel('Open in'))}</button>` : '') +
+      `<button type="button" class="uinsp-btn" data-fp-act="diff">◆ Diff</button>` +
     `</span></div>`;
+}
+
+function fpAssetHeadHtml(p, staged) {
+  const [ico, kind] = uinspAssetKind(p.path);
+  const status = fpStatusOf(p.path, staged);
+  return `<div class="uinsp-assethead"><span class="uinsp-bigico">${ico}</span><span class="uinsp-atext">` +
+    `<span class="uinsp-aname">${escapeHtml(p.path.split('/').pop())}</span>` +
+    `<span class="uinsp-asub">${escapeHtml(kind)}${status ? ` · ${escapeHtml(status)}` : ''} · <span class="uinsp-apath">${escapeHtml(p.path)}</span></span></span></div>`;
 }
 
 // selectFile hands over here while the Properties view is on. `inPlace`: the same file is
@@ -192,18 +278,26 @@ async function renderFileProps(path, staged, inPlace) {
   fileProps.last = { path, staged, props: p };
   const root = box.querySelector('.fprops');
   if (inPlace && root && root.dataset.path === path) {
-    root.querySelector('.fp-head-host').innerHTML = fpHeadHtml(p, staged);
+    root.querySelector('.fp-head-host').innerHTML = fpToolbarHtml(p);
+    root.querySelector('.fp-asset-host').innerHTML = fpAssetHeadHtml(p, staged);
     root.querySelector('.fp-file').innerHTML = fpFileSectionsHtml(p, staged);
     // Re-read what is open, in place: an edit made in Unity meanwhile shows up.
     const objs = root.querySelector('.fp-objs');
     if (objs) fpLoadObjects(objs, path, true);
-    root.querySelectorAll('.fp-unity > .uall-host, .fp-meta-body > .uall-host').forEach(h => unityLoadAllProps(h));
+    root.querySelectorAll('.uall-host').forEach(h => { if (!h.closest('.fp-objs')) unityLoadAllProps(h); });
+    const tex = root.querySelector('.fp-tex-host');
+    if (tex && tex.closest('details').open) mountTextureEditor(tex, [tex.dataset.tex], { single: true });
     return;
   }
-  box.innerHTML = `<div class="umulti fprops" data-path="${fpAttr(path)}">` +
-    `<div class="fp-head-host">${fpHeadHtml(p, staged)}</div>` +
-    // For a Unity file its own properties are what was asked for; the file's come after.
-    fpUnityHtml(p) + `<div class="fp-file">${fpFileSectionsHtml(p, staged)}</div>` + `</div>`;
+  const u = p.unity || {};
+  const scene = u.yaml && !u.meta;
+  box.innerHTML = `<div class="uinsp fprops" data-path="${fpAttr(path)}">` +
+    `<div class="fp-head-host">${fpToolbarHtml(p)}</div>` +
+    // For a Unity file its objects are what was asked for; the file's properties come after.
+    (scene ? `<div class="fp-objs" data-path="${fpAttr(path)}"><div class="uinsp-loading"><span class="loading"></span> Reading the file…</div></div>` : '') +
+    `<div class="uinsp-filewin"><div class="fp-asset-host">${fpAssetHeadHtml(p, staged)}</div>` +
+      fpUnityHtml(p) + `<div class="fp-file">${fpFileSectionsHtml(p, staged)}</div></div>` +
+    `</div>`;
   fpWire(box.querySelector('.fprops'), path);
 }
 
@@ -224,21 +318,34 @@ function fpWire(root, path) {
     const a = act.dataset.fpAct;
     if (a === 'diff') toggleFileProps(false);
     else if (a === 'open') openPathsInEditor([path]);
-    else if (a === 'reveal') {
+    else if (a === 'debug') {
+      fileProps.debug = !fileProps.debug;
+      act.classList.toggle('on', fileProps.debug);
+      root.querySelectorAll('.uall-host[data-look="inspector"]').forEach(h => { if (h._data) uinspDraw(h, h._data); });
+    } else if (a === 'reveal') {
       const r = await gs.revealPath(path);
       if (!r.ok) showToast(r.error || 'Could not open the folder', 'error', 5000);
     }
   });
+  // Folded components of the file's own sections are remembered like the inspector's.
+  root.addEventListener('toggle', (e) => {
+    const det = e.target;
+    if (!det.classList || !det.classList.contains('uinsp-comp') || !det.dataset.ckey || !det.dataset.ckey.startsWith('fp|')) return;
+    if (det.open) memo.closed.delete(det.dataset.ckey); else memo.closed.add(det.dataset.ckey);
+    if (det.classList.contains('fp-import')) fpFillTexture(root);
+  }, true);
+  uinspWire(root);
   const objs = root.querySelector('.fp-objs');
   if (objs) fpLoadObjects(objs, path, false);
-  const own = root.querySelector('.fp-unity > .uall-host');
+  const own = root.querySelector('.fp-meta-own > .uall-host');
   if (own) unityLoadAllProps(own);
+  fpFillTexture(root);
   const meta = root.querySelector('.fp-meta');
   if (meta) {
     const fill = () => {
       const body = meta.querySelector('.fp-meta-body');
       if (meta.open && !body.firstChild) {
-        body.innerHTML = unityAllPropsPlaceholder(body.dataset.meta, '');
+        body.innerHTML = fpHostHtml(body.dataset.meta, '');
         unityLoadAllProps(body.firstChild);
       }
     };
@@ -247,7 +354,12 @@ function fpWire(root, path) {
   }
 }
 
-// ---------- Changing one property ----------
+function fpFillTexture(root) {
+  const host = root.querySelector('.fp-tex-host');
+  if (host && host.closest('details').open && !host.firstChild) mountTextureEditor(host, [host.dataset.tex], { single: true });
+}
+
+// ---------- Changing one of the file's own properties ----------
 
 const FP_LABEL = { readOnly: 'read-only flag', executable: 'executable bit', bom: 'byte-order mark', eol: 'line endings',
   lfs: 'LFS storage', assumeUnchanged: 'assume-unchanged', skipWorktree: 'skip-worktree' };
@@ -293,83 +405,591 @@ async function fpSet(path, prop, value, el) {
   if (typeof refreshStatus === 'function') refreshStatus();
 }
 
-// ---------- Unity: every object in the file ----------
+// ---------- Unity: Hierarchy ----------
 
-async function fpLoadObjects(host, path, inPlace) {
+// An Inspector for one object (or a .meta, node ''); unityLoadAllProps hands its answer to
+// uinspDraw because of data-look.
+const fpHostHtml = (path, node) =>
+  `<div class="uall-host" data-look="inspector" data-uedit-path="${fpAttr(path)}" data-node="${fpAttr(node)}">` +
+  `<div class="uinsp-loading"><span class="loading"></span> Reading every property…</div></div>`;
+
+async function fpLoadObjects(host, path, reload) {
   const memo = filePropsMemo(path);
   const r = await gs.unityFileObjects(path);
   if (!host.isConnected) return;
   if (!r.ok) { host.innerHTML = `<div class="imgdiff-error">${escapeHtml(r.error)}</div>`; return; }
   const objects = r.data.objects || [];
-  if (!objects.length) { host.innerHTML = `<div class="sdiff-note">This file holds no objects.</div>`; return; }
+  if (!objects.length) { host.innerHTML = uinspHelp('This file holds no objects.'); return; }
   host._objects = objects;
-  if (!host.querySelector('.fp-objs-rows')) {
-    host.innerHTML = `<div class="fp-objs-bar"><input type="search" class="uall-filter commit-search fp-objs-filter" placeholder="Filter ${objects.length.toLocaleString()} objects by name, component or path…" />` +
-      `<span class="fp-dim fp-objs-count"></span></div><div class="fp-objs-rows"></div>`;
+  // One object (a material, a ScriptableObject) has no hierarchy worth a window: just its inspector.
+  const single = objects.length === 1;
+  if (!host.querySelector('.uinsp-split') || host.querySelector('.uinsp-split').classList.contains('single') !== single) {
+    host.innerHTML = `<div class="uinsp-split${single ? ' single' : ''}">` +
+      (single ? '' : `<div class="uinsp-win uinsp-hierwin"><div class="uinsp-wintab"><span class="uinsp-tab"><span class="uinsp-tab-ico">☰</span>Hierarchy</span></div>` +
+        `<div class="uinsp-hbar"><input type="search" class="uinsp-search fp-objs-filter" spellcheck="false" /><span class="fp-objs-count"></span></div>` +
+        `<div class="uinsp-hrows" tabindex="0"></div></div>`) +
+      `<div class="uinsp-win uinsp-inspwin"><div class="uinsp-wintab"><span class="uinsp-tab"><span class="uinsp-tab-ico">ⓘ</span>Inspector</span></div>` +
+        `<div class="uinsp-insp"></div></div></div>`;
     const filter = host.querySelector('.fp-objs-filter');
-    filter.value = memo.filter;
-    filter.oninput = () => { memo.filter = filter.value; memo.limit = FP_ROWS; fpDrawObjects(host, path); };
-    host.addEventListener('toggle', (e) => {
-      const det = e.target;
-      if (!det.classList || !det.classList.contains('fp-obj')) return;
-      const id = det.dataset.node;
-      if (det.open) { memo.open.add(id); fpFillObject(det, path); }
-      else memo.open.delete(id);
-    }, true);
-    host.addEventListener('click', (e) => {
-      const more = e.target.closest('[data-fp-more]');
-      if (!more) return;
-      e.preventDefault();
-      memo.limit += FP_ROWS;
-      fpDrawObjects(host, path);
-    });
-  } else {
-    host.querySelector('.fp-objs-filter').placeholder = `Filter ${objects.length.toLocaleString()} objects by name, component or path…`;
+    if (filter) {
+      filter.value = memo.filter;
+      filter.oninput = () => { memo.filter = filter.value; memo.limit = FP_ROWS; fpDrawObjects(host, path); };
+      fpWireHierarchy(host, path);
+    }
   }
-  fpDrawObjects(host, path, inPlace);
+  const filter = host.querySelector('.fp-objs-filter');
+  if (filter) filter.placeholder = `Search ${objects.length.toLocaleString()} objects…`;
+  if (memo.expanded == null) {
+    // Unity opens a prefab on its root; a scene's roots start folded.
+    const roots = objects.filter(o => o.inHierarchy && o.depth === 0);
+    memo.expanded = new Set(roots.length <= 3 ? roots.map(o => o.id) : []);
+  }
+  if (!memo.selected || !objects.some(o => o.id === memo.selected)) memo.selected = objects[0].id;
+  if (!single) fpDrawObjects(host, path);
+  fpShowObject(host, path, reload);
 }
 
-function fpFillObject(det, path) {
-  const body = det.querySelector('.fp-obj-body');
-  if (body.querySelector('.uall-host')) return;
-  body.innerHTML = unityAllPropsPlaceholder(path, det.dataset.node);
-  unityLoadAllProps(body.firstChild);
+// The rows a folded hierarchy shows: depth-first order, skipping what sits under a closed row.
+function fpVisibleObjects(objects, expanded) {
+  const out = [];
+  let hideBelow = Infinity;
+  objects.forEach((o, i) => {
+    if (!o.inHierarchy) return;
+    if (o.depth > hideBelow) return;
+    hideBelow = Infinity;
+    const next = objects[i + 1];
+    const kids = !!(next && next.inHierarchy && next.depth > o.depth);
+    out.push({ o, kids });
+    if (kids && !expanded.has(o.id)) hideBelow = o.depth;
+  });
+  return out;
 }
 
-function fpDrawObjects(host, path, reload) {
+function fpDrawObjects(host, path) {
   const memo = filePropsMemo(path);
-  const rows = host.querySelector('.fp-objs-rows');
+  const rows = host.querySelector('.uinsp-hrows');
+  if (!rows) return;
   const objects = host._objects || [];
   const terms = memo.filter.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const hay = (o) => (o.name + ' ' + o.kind + ' ' + o.comps.join(' ') + ' ' + o.parent).toLowerCase();
-  const list = terms.length ? objects.filter(o => { const h = hay(o); return terms.every(t => h.includes(t)); }) : objects;
-  const shown = list.slice(0, memo.limit);
-  // Open objects keep their filled property tables across a redraw; each is re-read after.
-  const keep = new Map();
-  rows.querySelectorAll('.fp-obj[open]').forEach(d => {
-    const h = d.querySelector('.fp-obj-body > .uall-host');
-    if (h) keep.set(d.dataset.node, h);
-  });
-  rows.innerHTML = shown.map(o => {
-    const indent = terms.length ? 0 : Math.min(o.depth, 24);
-    const where = terms.length && o.parent ? `<span class="fp-dim fp-obj-parent">${escapeHtml(o.parent)}/</span>` : '';
-    const comps = o.comps.filter(c => c !== 'Transform' && c !== o.kind);
-    return `<details class="sdu-comp fp-obj${o.inHierarchy ? '' : ' outside'}" data-node="${fpAttr(o.id)}"${memo.open.has(o.id) ? ' open' : ''} style="--fp-depth:${indent}">` +
-      `<summary>${o.inHierarchy ? SDU_CUBE : ''}${where}<span class="sdu-name">${escapeHtml(o.name)}</span>` +
-      (o.kind && o.kind !== 'GameObject' && o.kind !== o.name ? `<span class="sdu-kind">${escapeHtml(o.kind)}</span>` : '') +
-      (comps.length ? `<span class="fp-dim fp-obj-comps">${escapeHtml(comps.slice(0, 6).join(', '))}${comps.length > 6 ? '…' : ''}</span>` : '') +
-      `<span class="sdu-count">${o.props} propert${o.props === 1 ? 'y' : 'ies'}</span></summary><div class="fp-obj-body"></div></details>`;
-  }).join('') +
-    (list.length > shown.length ? `<div class="sdu-more"><button type="button" class="mini-btn" data-fp-more="1">Show ${Math.min(FP_ROWS, list.length - shown.length)} more</button> of ${(list.length - shown.length).toLocaleString()} left</div>` : '') +
-    (!list.length ? `<div class="sdiff-note">No object matches the filter.</div>` : '');
+  const rowHtml = (o, kids, flat) => {
+    const prefab = o.kind === 'Prefab instance';
+    const open = memo.expanded.has(o.id);
+    const where = flat && o.parent ? `<span class="uinsp-hpath">${escapeHtml(o.parent)}/</span>` : '';
+    return `<div class="uinsp-hrow${o.id === memo.selected ? ' sel' : ''}${prefab ? ' prefab' : ''}" data-node="${fpAttr(o.id)}" style="--d:${flat ? 0 : Math.min(o.depth, 30)}"` +
+      ` title="${fpAttr([o.kind, ...o.comps].filter((c, i, a) => c && a.indexOf(c) === i).join(' · '))}">` +
+      `<span class="uinsp-harrow${kids ? (open ? ' open' : ' closed') : ''}"${kids ? ' data-harrow="1"' : ''}></span>` +
+      (prefab ? '<span class="uinsp-hico prefab">⬢</span>' : o.inHierarchy ? SDU_CUBE : `<span class="uinsp-hico">${uinspIcon(o.kind)}</span>`) +
+      `${where}<span class="uinsp-hname">${escapeHtml(o.name)}</span></div>`;
+  };
+  let list, html;
+  if (terms.length) {
+    list = objects.filter(o => { const h = hay(o); return terms.every(t => h.includes(t)); });
+    html = list.slice(0, memo.limit).map(o => rowHtml(o, false, true)).join('');
+  } else {
+    const vis = fpVisibleObjects(objects, memo.expanded);
+    const outside = objects.filter(o => !o.inHierarchy);
+    list = vis.concat(outside.map(o => ({ o, kids: false })));
+    const shown = list.slice(0, memo.limit);
+    html = shown.map(({ o, kids }, i) =>
+      (!o.inHierarchy && (i === 0 || shown[i - 1].o.inHierarchy) ? `<div class="uinsp-hsep">Not in the hierarchy</div>` : '') + rowHtml(o, kids, false)).join('');
+  }
+  rows.innerHTML = html +
+    (list.length > memo.limit ? `<div class="uinsp-hmore"><button type="button" class="uinsp-btn" data-fp-more="1">Show ${Math.min(FP_ROWS, list.length - memo.limit)} more</button> of ${(list.length - memo.limit).toLocaleString()} left</div>` : '') +
+    (!list.length ? `<div class="uinsp-hsep">No object matches the search.</div>` : '');
   const count = host.querySelector('.fp-objs-count');
-  if (count) count.textContent = terms.length ? `${list.length.toLocaleString()} of ${objects.length.toLocaleString()}` : `${objects.length.toLocaleString()} objects`;
-  rows.querySelectorAll('.fp-obj[open]').forEach(d => {
-    const old = keep.get(d.dataset.node);
-    if (old) {
-      d.querySelector('.fp-obj-body').appendChild(old);
-      if (reload) unityLoadAllProps(old);
-    } else fpFillObject(d, path);
+  if (count) count.textContent = terms.length ? `${list.length.toLocaleString()} / ${objects.length.toLocaleString()}` : '';
+}
+
+function fpWireHierarchy(host, path) {
+  const memo = filePropsMemo(path);
+  const rows = host.querySelector('.uinsp-hrows');
+  const toggle = (id, open) => {
+    if (open == null ? !memo.expanded.has(id) : open) memo.expanded.add(id); else memo.expanded.delete(id);
+    fpDrawObjects(host, path);
+  };
+  const select = (id) => {
+    if (memo.selected === id) return;
+    memo.selected = id;
+    rows.querySelectorAll('.uinsp-hrow.sel').forEach(r => r.classList.remove('sel'));
+    const row = rows.querySelector(`.uinsp-hrow[data-node="${CSS.escape(id)}"]`);
+    if (row) { row.classList.add('sel'); row.scrollIntoView({ block: 'nearest' }); }
+    fpShowObject(host, path, false);
+  };
+  rows.addEventListener('mousedown', (e) => {
+    const more = e.target.closest('[data-fp-more]');
+    if (more) { e.preventDefault(); memo.limit += FP_ROWS; fpDrawObjects(host, path); return; }
+    const row = e.target.closest('.uinsp-hrow');
+    if (!row) return;
+    if (e.target.closest('[data-harrow]')) { e.preventDefault(); rows.focus(); toggle(row.dataset.node); return; }
+    select(row.dataset.node);
+  });
+  rows.addEventListener('dblclick', (e) => {
+    const row = e.target.closest('.uinsp-hrow');
+    if (row && row.querySelector('[data-harrow]')) toggle(row.dataset.node);
+  });
+  // Unity's keys: ↑/↓ move, → opens (or steps in), ← closes (or steps out).
+  rows.addEventListener('keydown', (e) => {
+    const all = [...rows.querySelectorAll('.uinsp-hrow')];
+    const i = all.findIndex(r => r.dataset.node === memo.selected);
+    const cur = all[i];
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const next = all[Math.max(0, Math.min(all.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))];
+      if (next) select(next.dataset.node);
+    } else if (e.key === 'ArrowRight' && cur) {
+      e.preventDefault();
+      if (cur.querySelector('.uinsp-harrow.closed')) toggle(cur.dataset.node, true);
+      else if (cur.querySelector('.uinsp-harrow.open') && all[i + 1]) select(all[i + 1].dataset.node);
+    } else if (e.key === 'ArrowLeft' && cur) {
+      e.preventDefault();
+      if (cur.querySelector('.uinsp-harrow.open')) { toggle(cur.dataset.node, false); return; }
+      const d = Number(cur.style.getPropertyValue('--d'));
+      for (let j = i - 1; j >= 0; j--) if (Number(all[j].style.getPropertyValue('--d')) < d) { select(all[j].dataset.node); break; }
+    }
+  });
+}
+
+// The Inspector half: the selected object's properties. `reload` re-reads the same object
+// in place (the watcher); a different object gets a fresh host.
+function fpShowObject(host, path, reload) {
+  const memo = filePropsMemo(path);
+  const insp = host.querySelector('.uinsp-insp');
+  if (!insp) return;
+  const cur = insp.querySelector('.uall-host');
+  if (cur && cur.dataset.node === memo.selected) { if (reload) unityLoadAllProps(cur); return; }
+  // A value being typed is saved before its object goes away, as Unity does on selection.
+  const a = document.activeElement;
+  if (a && insp.contains(a)) a.blur();
+  insp.innerHTML = fpHostHtml(path, memo.selected);
+  insp.scrollTop = 0;
+  unityLoadAllProps(insp.firstChild);
+}
+
+// ---------- Unity: Inspector ----------
+
+// What Unity's normal inspector does not show (⚙ Debug shows them). m_Enabled sits in the
+// component's header, m_LocalRotation is edited as the Euler angles Unity shows.
+const UINSP_HIDDEN = /^(m_ObjectHideFlags|m_CorrespondingSourceObject|m_PrefabInstance|m_PrefabAsset|m_PrefabParentObject|m_PrefabInternal|m_GameObject|m_EditorHideFlags|m_EditorClassIdentifier|m_Father|m_RootOrder|m_LocalEulerAnglesHint|m_Enabled|m_ConstrainProportionsScale)$/;
+// Unity's 0/1 bools look like ints and enums; these names are bools wherever they turn up
+// (m_CastShadows, also 0/1, is an enum and stays a number).
+const UINSP_BOOLISH = /(^|\.)(m_)?(Is[A-Z]\w*|is[A-Z]\w*|Has[A-Z]\w*|Use[A-Z]\w*|use[A-Z]\w*|Enabled?|enabled|ReceiveShadows|Convex|Loop|loop|Mute|PlayOnAwake|BypassEffects|BypassListenerEffects|BypassReverbZones|AutoBake|RaycastTarget|PreserveAspect|FillCenter|Maskable|RichText|WordWrapping|AlphaIsTransparency|sRGBTexture|isReadable|enableMipMap|ApplyRootMotion)$/;
+
+const uinspNum = (n) => {
+  if (!isFinite(n)) return '0';
+  if (Math.abs(n) < 1e-7) return '0';
+  const s = String(Number(n.toPrecision(7)));
+  return s === '-0' ? '0' : s;
+};
+
+// Unity's Quaternion.Euler (Z, then X, then Y) and back.
+function uinspEulerToQuat(x, y, z) {
+  const r = Math.PI / 360;
+  const cx = Math.cos(x * r), sx = Math.sin(x * r), cy = Math.cos(y * r), sy = Math.sin(y * r), cz = Math.cos(z * r), sz = Math.sin(z * r);
+  return {
+    x: cy * sx * cz + sy * cx * sz,
+    y: sy * cx * cz - cy * sx * sz,
+    z: cy * cx * sz - sy * sx * cz,
+    w: cy * cx * cz + sy * sx * sz,
+  };
+}
+function uinspQuatToEuler(q) {
+  const d = 180 / Math.PI;
+  const sinx = Math.max(-1, Math.min(1, 2 * (q.w * q.x - q.y * q.z)));
+  return {
+    x: Math.asin(sinx) * d,
+    y: Math.atan2(2 * (q.w * q.y + q.x * q.z), 1 - 2 * (q.x * q.x + q.y * q.y)) * d,
+    z: Math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.x * q.x + q.z * q.z)) * d,
+  };
+}
+const uinspParts = (v) => { const k = ueditKind(v, ''); return k && k.kind === 'vector' ? k.parts : null; };
+const uinspObj = (parts) => Object.fromEntries(parts.map(([k, v]) => [k, Number(v)]));
+
+// Flattened keys (`a.b[2].c`) back into Unity's tree of foldouts.
+function uinspTree(props, strip) {
+  const root = { kids: new Map() };
+  for (const [key, value] of props) {
+    const rel = strip && key.startsWith(strip) ? key.slice(strip.length) : key;
+    const segs = rel.match(/\[\d+\]|[^.[\]]+/g) || [rel];
+    let n = root, path = '';
+    for (const s of segs) {
+      path += (path && s[0] !== '[' ? '.' : '') + s;
+      if (!n.kids.has(s)) n.kids.set(s, { name: s, index: s[0] === '[' ? Number(s.slice(1, -1)) : null, path, kids: new Map(), leaf: null });
+      n = n.kids.get(s);
+    }
+    n.leaf = [key, value];
+  }
+  return root;
+}
+
+// One property's field, the way Unity's inspector draws its type.
+function uinspField(ctx, doc, key, v) {
+  const data = `data-doc="${fpAttr(doc)}" data-prop="${fpAttr(key)}" data-value="${fpAttr(v)}"`;
+  if (/^\{fileID:/.test(v)) {
+    return `<span class="uinsp-objf" title="References are shown, not changed here — there is no asset picker">` +
+      `<span class="uinsp-objico">◎</span><span class="uinsp-objname">${prettyUnityValue(v, ctx.refs)}</span><span class="uinsp-objdot">⊙</span></span>`;
+  }
+  const can = !!unityEditAttrs(ctx.edit, doc, key, v);
+  const dis = can ? '' : ' disabled title="Unity\'s own bookkeeping — not edited here"';
+  const k = ueditKind(v, key) || { kind: 'text' };
+  if ((UEDIT_BOOL.test(key) || UINSP_BOOLISH.test(key)) && (v === '0' || v === '1')) {
+    return `<input type="checkbox" class="uinsp-in uinsp-check" ${data} data-kind="bool"${v === '1' ? ' checked' : ''}${dis}>`;
+  }
+  if (k.kind === 'vector') {
+    const nums = k.parts.map(p => Number(p[1]));
+    if (isColorParts(k.parts) && nums.slice(0, 3).every(n => n >= 0 && n <= 1) && !fileProps.debug) {
+      const hex = '#' + k.parts.slice(0, 3).map(p => to255(p[1]).toString(16).padStart(2, '0')).join('');
+      const a = k.parts[3] ? Number(k.parts[3][1]) : null;
+      return `<span class="uinsp-color" data-group="1">` +
+        `<span class="uinsp-swatchbox"><input type="color" class="uinsp-in uinsp-swatch" ${data} data-kind="color" value="${hex}"${dis}>` +
+        (a != null ? `<span class="uinsp-abar"><span style="width:${Math.max(0, Math.min(1, a)) * 100}%"></span></span>` : '') + `</span>` +
+        (a != null ? `<label class="uinsp-vl" data-scrub="1">A</label><input class="uinsp-in uinsp-num uinsp-alpha" ${data} data-kind="vector" data-part="a" value="${fpAttr(k.parts[3][1])}"${dis}>` : '') +
+        `</span>`;
+    }
+    return `<span class="uinsp-vec" data-group="1">` + k.parts.map(([pk, pv]) =>
+      `<span class="uinsp-vpart"><label class="uinsp-vl"${can ? ' data-scrub="1"' : ''}>${escapeHtml(pk.length === 1 ? pk.toUpperCase() : uinspNice(pk))}</label>` +
+      `<input class="uinsp-in uinsp-num" ${data} data-kind="vector" data-part="${fpAttr(pk)}" value="${fpAttr(pv)}" spellcheck="false"${dis}></span>`).join('') + `</span>`;
+  }
+  if (k.kind === 'number') return `<input class="uinsp-in uinsp-num" ${data} data-kind="number" value="${fpAttr(v)}" spellcheck="false"${dis}>`;
+  if (/\n/.test(v) || v.length > 80) return `<textarea class="uinsp-in uinsp-area" ${data} data-kind="text" rows="3" spellcheck="false"${dis}>${escapeHtml(v)}</textarea>`;
+  return `<input class="uinsp-in" ${data} data-kind="text" value="${fpAttr(v)}" spellcheck="false"${dis}>`;
+}
+
+const uinspScrubbable = (ctx, doc, key, v) => {
+  const k = ueditKind(v, key);
+  return !!(k && k.kind === 'number' && !UINSP_BOOLISH.test(key) && unityEditAttrs(ctx.edit, doc, key, v));
+};
+
+// The rows under one tree node: leaves as fields, maps and lists as Unity's foldouts.
+function uinspRows(ctx, doc, node, depth) {
+  let html = '';
+  for (const child of node.kids.values()) {
+    let label = child.index != null ? `Element ${child.index}` : uinspNice(child.name);
+    let n = child;
+    // A list of one-key maps (a material's m_Floats[3]._Metallic) is labelled by the key.
+    if (child.index != null && !child.leaf && child.kids.size === 1) {
+      const only = [...child.kids.values()][0];
+      if (only.index == null) { n = only; label = uinspNice(only.name); }
+    }
+    const search = (label + ' ' + n.path).toLowerCase();
+    if (n.leaf) {
+      const [key, v] = n.leaf;
+      html += uinspRow(escapeHtml(label), uinspField(ctx, doc, key, v), { depth, title: key, search, scrub: uinspScrubbable(ctx, doc, key, v) });
+    }
+    if (n.kids.size) {
+      const isList = [...n.kids.values()].every(k => k.index != null);
+      const fk = `${doc}|${n.path}`;
+      const open = ctx.memo.folds.has(fk) ? ctx.memo.folds.get(fk) : (!isList && depth < 2);
+      const size = isList ? `<input class="uinsp-in uinsp-num" value="${n.kids.size}" disabled title="Elements are added and removed in Unity">` : '';
+      html += `<details class="uinsp-fold" data-fold="${fpAttr(fk)}"${open ? ' open' : ''}>` +
+        `<summary class="uinsp-row uinsp-foldrow" style="--d:${depth}" data-search="${fpAttr(search)}"><span class="uinsp-label" title="${fpAttr(n.path)}">${escapeHtml(label)}</span>` +
+        `<span class="uinsp-val">${size}</span></summary>` + uinspRows(ctx, doc, n, depth + 1) + `</details>`;
+    }
+  }
+  return html;
+}
+
+// Transform's three rows, as Unity draws them: Rotation is Euler angles — the hint Unity keeps
+// beside the quaternion when there is one, else worked out from the quaternion.
+function uinspTransformRows(ctx, c, map) {
+  const doc = c.id;
+  let html = '';
+  const vec = (label, key) => map.has(key)
+    ? uinspRow(label, uinspField(ctx, doc, key, map.get(key)), { title: key, search: (label + ' ' + key).toLowerCase() }) : '';
+  html += vec('Position', 'm_LocalPosition');
+  const q = map.get('m_LocalRotation'), hint = map.get('m_LocalEulerAnglesHint');
+  const qp = q && uinspParts(q);
+  if (qp) {
+    const hp = hint && uinspParts(hint);
+    const e = hp ? uinspObj(hp) : uinspQuatToEuler(uinspObj(qp));
+    const can = !!unityEditAttrs(ctx.edit, doc, 'm_LocalRotation', q);
+    const data = `data-doc="${fpAttr(doc)}" data-prop="m_LocalRotation" data-value="${fpAttr(q)}" data-hint="${fpAttr(hint || '')}"`;
+    html += uinspRow('Rotation', `<span class="uinsp-vec" data-group="1">` + ['x', 'y', 'z'].map(a =>
+      `<span class="uinsp-vpart"><label class="uinsp-vl"${can ? ' data-scrub="1"' : ''}>${a.toUpperCase()}</label>` +
+      `<input class="uinsp-in uinsp-num" ${data} data-kind="rotation" data-part="${a}" value="${uinspNum(e[a])}" spellcheck="false"${can ? '' : ' disabled'}></span>`).join('') + `</span>`,
+    { title: 'Euler angles — written as m_LocalRotation (and the hint Unity keeps beside it)', search: 'rotation m_localrotation' });
+  }
+  html += vec('Scale', 'm_LocalScale');
+  return html;
+}
+
+function uinspCompHtml(ctx, c) {
+  const debug = fileProps.debug;
+  const strip = c.strip || '';
+  const map = new Map(c.props);
+  const script = map.has('m_Script');
+  const name = escapeHtml(c.type === 'File' ? 'File' : uinspNice(c.type)) + (script ? ' <span class="uinsp-cdim">(Script)</span>' : '');
+  const en = !debug && map.has('m_Enabled') && /^[01]$/.test(map.get('m_Enabled'))
+    ? `<input type="checkbox" class="uinsp-in uinsp-check uinsp-cen" data-doc="${fpAttr(c.id)}" data-prop="m_Enabled" data-value="${fpAttr(map.get('m_Enabled'))}" data-kind="bool"` +
+      `${map.get('m_Enabled') === '1' ? ' checked' : ''}${unityEditAttrs(ctx.edit, c.id, 'm_Enabled', map.get('m_Enabled')) ? '' : ' disabled'} title="Enabled">`
+    : '';
+  let body = '';
+  if (!debug && /Transform$/.test(c.type) && map.has('m_LocalPosition')) {
+    body += uinspTransformRows(ctx, c, map);
+    const rest = c.props.filter(([k]) => !/^m_Local(Position|Rotation|Scale)$/.test(k) && !UINSP_HIDDEN.test(k));
+    body += uinspRows(ctx, c.id, uinspTree(rest, strip), 0);
+  } else {
+    if (!debug && script) body += uinspRow('Script', uinspField(ctx, c.id, 'm_Script', map.get('m_Script')), { title: 'm_Script', cls: 'uinsp-script' });
+    const props = debug ? c.props : c.props.filter(([k]) => k !== 'm_Script' && !UINSP_HIDDEN.test(strip && k.startsWith(strip) ? k.slice(strip.length) : k));
+    body += debug
+      ? props.map(([k, v]) => uinspRow(escapeHtml(strip && k.startsWith(strip) ? k.slice(strip.length) : k), uinspField(ctx, c.id, k, v),
+          { title: k, search: k.toLowerCase(), scrub: uinspScrubbable(ctx, c.id, k, v) })).join('')
+      : uinspRows(ctx, c.id, uinspTree(props, strip), 0);
+  }
+  if (c.total > c.props.length) {
+    body += `<div class="uinsp-btnrow">…and ${(c.total - c.props.length).toLocaleString()} more <button type="button" class="uinsp-btn" data-uall-more="${c.total}">Show all ${c.total.toLocaleString()}</button></div>`;
+  }
+  if (!body) body = `<div class="uinsp-empty">No properties.</div>`;
+  const ckey = 'c|' + c.type;
+  return uinspComp(ckey, uinspIcon(c.type, script), name, body, { closed: ctx.memo.closed.has(ckey), head: en });
+}
+
+// A GameObject's header: active, name, static; tag and layer under it.
+function uinspGoHeadHtml(ctx, go) {
+  const map = new Map(go.props);
+  const f = (key, cls, extra = '') => {
+    if (!map.has(key)) return '';
+    const v = map.get(key);
+    const can = !!unityEditAttrs(ctx.edit, go.id, key, v);
+    return `<input class="uinsp-in ${cls}" data-doc="${fpAttr(go.id)}" data-prop="${key}" data-value="${fpAttr(v)}" data-kind="${/Layer$/.test(key) ? 'number' : 'text'}" value="${fpAttr(v)}" spellcheck="false"${can ? '' : ' disabled'}${extra}>`;
+  };
+  const tick = (key, kind, checked, title) => map.has(key)
+    ? `<input type="checkbox" class="uinsp-in uinsp-check" data-doc="${fpAttr(go.id)}" data-prop="${key}" data-value="${fpAttr(map.get(key))}" data-kind="${kind}"${checked ? ' checked' : ''} title="${fpAttr(title)}">`
+    : '';
+  const stat = map.get('m_StaticEditorFlags');
+  return `<div class="uinsp-gohead"><div class="uinsp-gorow">` +
+      `<span class="uinsp-goico">${SDU_CUBE}</span>` +
+      tick('m_IsActive', 'bool', map.get('m_IsActive') === '1', 'Active') +
+      f('m_Name', 'uinsp-goname') +
+      (stat != null ? `<label class="uinsp-static-tick">Static ${tick('m_StaticEditorFlags', 'static', stat !== '0', 'Static (every static flag on or off)')}</label>` : '') +
+    `</div><div class="uinsp-gorow2">` +
+      (map.has('m_TagString') ? `<span class="uinsp-golab">Tag</span>${f('m_TagString', 'uinsp-gotag')}` : '') +
+      (map.has('m_Layer') ? `<span class="uinsp-golab">Layer</span>${f('m_Layer', 'uinsp-golayer')}` : '') +
+    `</div></div>`;
+}
+
+// unityLoadAllProps (26-unity-edit.js) hands a data-look="inspector" host's answer here.
+function uinspDraw(host, data) {
+  host._data = data;
+  const path = host.dataset.ueditPath;
+  const memo = filePropsMemo(path);
+  const ctx = { memo, refs: { assetPaths: data.assetPaths || {}, objectNames: data.objectNames || {} }, edit: { path } };
+  const comps = data.components || [];
+  const go = comps.find(c => c.self && c.type === 'GameObject');
+  let html = '';
+  if (go) html += uinspGoHeadHtml(ctx, go);
+  for (const c of comps) {
+    if (c === go && !fileProps.debug) continue;
+    html += uinspCompHtml(ctx, c);
+  }
+  const total = comps.reduce((n, c) => n + c.total, 0);
+  const scroller = host.closest('.uinsp-insp');
+  const top = scroller ? scroller.scrollTop : 0;
+  host.innerHTML = (total > 12 ? `<div class="uinsp-pfilter"><input type="search" class="uinsp-search uall-filter" placeholder="Search properties…" spellcheck="false" /></div>` : '') + html;
+  if (scroller) scroller.scrollTop = top;
+  const filter = host.querySelector('.uall-filter');
+  if (filter) {
+    filter.value = memo.propFilter;
+    filter.oninput = () => { memo.propFilter = filter.value; uinspFilter(host, filter.value); };
+    if (memo.propFilter) uinspFilter(host, memo.propFilter);
+  }
+  host.querySelectorAll('[data-uall-more]').forEach(b => {
+    b.onclick = (e) => {
+      e.preventDefault();
+      host.dataset.max = String(Math.max(Number(host.dataset.max) || 0, Number(b.dataset.uallMore)));
+      b.disabled = true;
+      unityLoadAllProps(host);
+    };
+  });
+  if (typeof unityWireImagePreviews === 'function' && !host._previews) { unityWireImagePreviews(host); host._previews = true; }
+}
+
+// Narrow to the rows that match; a foldout stays when anything under it does, and is opened
+// for the search without that being remembered as the user's choice.
+function uinspFilter(host, text) {
+  const terms = text.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  host._filtering = true;
+  const match = (el) => terms.every(t => (el.dataset.search || '').includes(t));
+  host.querySelectorAll('.uinsp-row[data-search]:not(.uinsp-foldrow)').forEach(r => { r.style.display = !terms.length || match(r) ? '' : 'none'; });
+  [...host.querySelectorAll('details.uinsp-fold')].reverse().forEach(d => {
+    const any = !terms.length || match(d.querySelector(':scope > summary')) ||
+      [...d.querySelectorAll('.uinsp-row[data-search]:not(.uinsp-foldrow)')].some(r => r.style.display !== 'none');
+    d.style.display = any ? '' : 'none';
+    if (terms.length && any && !d.open) { d.open = true; d.dataset.searchOpened = '1'; }
+    if (!terms.length && d.dataset.searchOpened) { d.open = false; delete d.dataset.searchOpened; }
+  });
+  host.querySelectorAll('details.uinsp-comp').forEach(c => {
+    const any = !terms.length || [...c.querySelectorAll('.uinsp-row[data-search]')].some(r => r.style.display !== 'none' && !r.closest('details[style*="none"]'));
+    c.style.display = any ? '' : 'none';
+  });
+  setTimeout(() => { host._filtering = false; }, 0);
+}
+
+// ---------- Unity: editing a field ----------
+
+// The new serialized value for `field`, or undefined when what is typed is not valid.
+function uinspBuild(field) {
+  const { kind, value } = field.dataset;
+  if (kind === 'bool') return field.checked ? '1' : '0';
+  if (kind === 'static') return field.checked ? '4294967295' : '0';
+  if (kind === 'number') { const v = field.value.trim(); return UEDIT_NUM.test(v) ? v : undefined; }
+  if (kind === 'text') {
+    const v = field.value;
+    if (/^\{/.test(value) && !/^\{.*\}$/.test(v.trim())) return undefined;   // a flow map stays one
+    return v;
+  }
+  if (kind === 'vector' || kind === 'color') {
+    const parts = uinspParts(value);
+    if (!parts) return undefined;
+    const group = field.closest('[data-group]');
+    const out = new Map(parts);
+    if (kind === 'color') {
+      const hex = field.value.slice(1);
+      ['r', 'g', 'b'].forEach((c, i) => out.set(c, from255(parseInt(hex.slice(i * 2, i * 2 + 2), 16))));
+    }
+    for (const inp of group.querySelectorAll('[data-part]')) {
+      const v = inp.value.trim();
+      if (!UEDIT_NUM.test(v)) { inp.classList.add('bad'); return undefined; }
+      out.set(inp.dataset.part, v);
+    }
+    return `{${[...out].map(([k, v]) => `${k}: ${v}`).join(', ')}}`;
+  }
+  return undefined;
+}
+
+async function uinspCommit(field) {
+  if (field._saving) return;
+  const host = field.closest('.uall-host');
+  if (!host) return;
+  const path = host.dataset.ueditPath;
+  const group = field.closest('[data-group]') || field;
+  const inputs = group === field ? [field] : [...group.querySelectorAll('.uinsp-in[data-prop]')];
+  inputs.forEach(i => i.classList.remove('bad'));
+  const { doc, prop, kind } = field.dataset;
+  const expect = field.dataset.value;
+  let edits, value;
+  if (kind === 'rotation') {
+    const e = {};
+    for (const inp of inputs) {
+      const v = inp.value.trim();
+      if (!UEDIT_NUM.test(v)) { inp.classList.add('bad'); inp.focus(); return; }
+      e[inp.dataset.part] = Number(v);
+    }
+    const q = uinspEulerToQuat(e.x, e.y, e.z);
+    // The stored quaternion keeps its own sign convention; flip ours to match it.
+    const old = uinspParts(expect);
+    const o = old ? uinspObj(old) : null;
+    if (o && (o.x * q.x + o.y * q.y + o.z * q.z + o.w * q.w) < 0) Object.keys(q).forEach(k => { q[k] = -q[k]; });
+    value = `{x: ${uinspNum(q.x)}, y: ${uinspNum(q.y)}, z: ${uinspNum(q.z)}, w: ${uinspNum(q.w)}}`;
+    edits = [{ doc, prop, value, expect }];
+    const hint = field.dataset.hint;
+    if (hint) edits.push({ doc, prop: 'm_LocalEulerAnglesHint', value: `{x: ${uinspNum(e.x)}, y: ${uinspNum(e.y)}, z: ${uinspNum(e.z)}}`, expect: hint });
+    if (inputs.every(i => i.value === i.defaultValue)) return;
+  } else {
+    value = uinspBuild(field);
+    if (value === undefined) { field.classList.add('bad'); showToast(`"${field.value}" is not a valid value here`, 'error', 3000); return; }
+    if (value === expect) return;
+    edits = [{ doc, prop, value, expect }];
+  }
+  // What was sent: a sibling field typed into while this saves is not part of it, and must
+  // stay dirty so that its own blur saves it.
+  const sent = inputs.map(i => (i.type === 'checkbox' ? i.checked : i.value));
+  const restore = () => inputs.forEach((i, n) => {
+    if (i.type === 'checkbox') i.checked = i.defaultChecked;
+    else if (i.value === sent[n]) i.value = i.defaultValue;
+  });
+  inputs.forEach(i => { i._saving = true; i.classList.add('uedit-saving'); });
+  let ok = false;
+  try {
+    const [f] = await ueditWrite([{ path, edits }]);
+    const bad = !f || f.error ? (f && f.error) || 'Not written' : (f.results || []).find(x => !x.ok);
+    if (bad) throw new Error(typeof bad === 'string' ? bad : bad.error || 'Not written');
+    ok = true;
+    inputs.forEach((i, n) => {
+      i.dataset.value = value;
+      if (kind === 'rotation' && edits[1]) i.dataset.hint = edits[1].value;
+      if (i.type === 'checkbox') i.defaultChecked = sent[n]; else i.defaultValue = sent[n];
+    });
+    const bar = group.querySelector && group.querySelector('.uinsp-abar > span');
+    if (bar) { const a = uinspParts(value).find(p => p[0] === 'a'); if (a) bar.style.width = `${Math.max(0, Math.min(1, Number(a[1]))) * 100}%`; }
+    const row = field.closest('.uinsp-row, .uinsp-gohead, .uinsp-chead');
+    if (row) { row.classList.remove('uedit-saved'); void row.offsetWidth; row.classList.add('uedit-saved'); }
+  } catch (err) {
+    restore();
+    showToast(err.message || String(err), 'error', 7000);
+  } finally {
+    inputs.forEach(i => { i._saving = false; i.classList.remove('uedit-saving'); });
+  }
+  // A sibling left while this one was saving (its blur found it busy): save it now.
+  const pending = ok && inputs.find(i => i.isConnected && uinspDirty(i) && document.activeElement !== i);
+  if (pending) uinspCommit(pending);
+}
+
+const uinspDirty = (i) => (i.type === 'checkbox' ? i.checked !== i.defaultChecked : i.value !== i.defaultValue);
+
+// Delegated once per panel: every inspector host in it (objects, the .meta) is redrawn often.
+function uinspWire(root) {
+  const isField = (el) => el && el.matches && el.matches('.uinsp-in[data-prop]') && el.closest('.uall-host');
+  root.addEventListener('toggle', (e) => {
+    const det = e.target;
+    const host = det.closest && det.closest('.uall-host[data-look]');
+    if (!host || host._filtering || det.dataset.searchOpened) return;
+    const memo = filePropsMemo(host.dataset.ueditPath);
+    if (det.classList.contains('uinsp-fold')) memo.folds.set(det.dataset.fold, det.open);
+    else if (det.classList.contains('uinsp-comp')) { if (det.open) memo.closed.delete(det.dataset.ckey); else memo.closed.add(det.dataset.ckey); }
+  }, true);
+  // A field being typed in counts as an open editor: the watcher must not redraw under it.
+  root.addEventListener('focusin', (e) => { if (isField(e.target)) e.target.classList.add('uedit-open'); });
+  root.addEventListener('focusout', (e) => {
+    const f = e.target;
+    if (!isField(f)) return;
+    // Leaving a field saves it, as in Unity — moving between X/Y/Z of one vector does too.
+    if (f.type !== 'checkbox' && f.type !== 'color' && uinspDirty(f)) uinspCommit(f).finally(() => f.classList.remove('uedit-open'));
+    else f.classList.remove('uedit-open');
+  });
+  root.addEventListener('change', (e) => {
+    const f = e.target;
+    if (!isField(f)) return;
+    if (f.type === 'checkbox' || f.type === 'color') uinspCommit(f);
+  });
+  root.addEventListener('keydown', (e) => {
+    const f = e.target;
+    if (!isField(f) || f.type === 'checkbox') return;
+    if (e.key === 'Enter' && !(f.tagName === 'TEXTAREA' && e.shiftKey)) { e.preventDefault(); f.blur(); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); f.value = f.defaultValue; f.classList.remove('bad'); f.blur(); }
+  });
+  // Drag a number's label to change it, as Unity does; one write when the mouse is let go.
+  root.addEventListener('mousedown', (e) => {
+    const lab = e.target.closest('[data-scrub]');
+    if (!lab || e.button !== 0) return;
+    const field = lab.classList.contains('uinsp-vl') ? lab.nextElementSibling : lab.parentElement.querySelector('.uinsp-val .uinsp-num');
+    if (!field || field.disabled || !isField(field)) return;
+    const start = Number(field.value.trim());
+    if (!isFinite(start)) return;
+    e.preventDefault();
+    const isInt = /^-?\d+$/.test(field.value.trim()) && field.dataset.kind !== 'rotation';
+    // Unity's drag sensitivity: faster for larger values, Shift ×4, Alt ×¼.
+    const base = isInt ? Math.max(1, Math.sqrt(Math.abs(start)) * 0.03) : Math.max(1, Math.sqrt(Math.abs(start))) * 0.03;
+    const x0 = e.clientX;
+    let moved = false;
+    field.classList.add('uedit-open');
+    document.body.classList.add('uinsp-scrubbing');
+    const move = (ev) => {
+      const dx = ev.clientX - x0;
+      if (!moved && Math.abs(dx) < 2) return;
+      moved = true;
+      const k = ev.shiftKey ? 4 : ev.altKey ? 0.25 : 1;
+      const v = start + dx * base * k;
+      field.value = isInt ? String(Math.round(v)) : uinspNum(Math.round(v * 1000) / 1000);
+    };
+    const up = () => {
+      window.removeEventListener('mousemove', move);
+      document.body.classList.remove('uinsp-scrubbing');
+      if (moved && uinspDirty(field)) uinspCommit(field).finally(() => field.classList.remove('uedit-open'));
+      else field.classList.remove('uedit-open');
+    };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up, { once: true });
   });
 }
 
@@ -430,3 +1050,7 @@ async function showHiddenFilesDialog() {
 }
 
 syncFilePropsButton();
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { uinspNice, uinspTree, uinspEulerToQuat, uinspQuatToEuler, uinspNum, fpVisibleObjects };
+}

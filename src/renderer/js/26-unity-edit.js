@@ -205,6 +205,8 @@ async function unityLoadAllProps(host) {
   // A value being typed in the old rows wins over a fresh read.
   if (host.querySelector('.uedit-open, .uedit-saving')) return;
   if (!r.ok) { host.innerHTML = `<div class="imgdiff-error">${escapeHtml(r.error || 'Could not read the file')}</div>`; return; }
+  // The ⚙ Properties view draws the same answer as Unity's Inspector (27-file-props.js).
+  if (host.dataset.look === 'inspector' && typeof uinspDraw === 'function' && (r.data.components || []).length) { uinspDraw(host, r.data); return; }
   const oldFilter = host.querySelector('.uall-filter');
   const keepFilter = oldFilter ? oldFilter.value : '';
   const refs = { assetPaths: r.data.assetPaths || {}, objectNames: r.data.objectNames || {} };

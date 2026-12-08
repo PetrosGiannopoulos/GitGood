@@ -646,6 +646,16 @@
   background: color-mix(in srgb, var(--crusader-red) 34%, transparent);
   color: #ffdede;
 }
+/* Invisible characters that changed (a CR, a byte-order mark) and git's "no newline at end
+   of file", named instead of drawn as nothing (04-diff.js INVISIBLE_MARK). The label is
+   ::before content, so selecting and copying the line never picks it up. */
+.ws-mark {
+  display: inline-block; margin: 0 3px; padding: 0 4px; vertical-align: 1px;
+  font-family: var(--font-ui, sans-serif); font-size: 9px; line-height: 13px; letter-spacing: .03em;
+  border: 1px solid currentColor; border-radius: 3px; opacity: .75; user-select: none; cursor: help;
+}
+.ws-mark::before { content: attr(data-mark); }
+.ws-mark.eof { font-style: italic; }
 
 /* ============================================
    PARTIAL STAGING — hunk buttons & line selection
@@ -2526,33 +2536,249 @@ select.utex-in { flex: 1; min-width: 0; }
 
 /* ---- File properties (27-file-props.js) ---- */
 .diff-props-btn.active { color: var(--gold-accent); border-color: var(--gold-accent); }
-.fp-head .fp-actions { margin-left: auto; display: inline-flex; gap: 6px; }
-.fp-sec { margin-bottom: 16px; }
-.fp-grid { display: grid; grid-template-columns: 1fr; gap: 2px; }
-.fp-row { display: flex; align-items: center; gap: 10px; font-size: 12px; min-height: 24px; padding: 1px 4px; border-radius: 2px; }
-.fp-row:hover { background: var(--bg-raised); }
-.fp-label { flex: 0 0 160px; color: var(--text-dim); }
-.fp-val { flex: 1; min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; }
-.fp-path { font-family: var(--font-mono); font-size: 11px; word-break: break-all; }
+/* The ⚙ Properties view is drawn in Unity's own editor skin (`.uinsp`) — dark, or Unity's
+   light skin under a light theme — because it edits what Unity's Inspector edits and should
+   read the same. Everything is scoped to .uinsp so the rest of the app keeps its theme. */
+.uinsp {
+  --u-bg: #383838; --u-head: #3e3e3e; --u-hover: #474747; --u-line: #232323; --u-line2: #2f2f2f;
+  --u-text: #c4c4c4; --u-hi: #e6e6e6; --u-dim: #8f8f8f;
+  --u-field: #2a2a2a; --u-field-b: #212121; --u-field-hover: #656565; --u-focus: #3a79bb;
+  --u-sel: #2c5d87; --u-sel-idle: #4d4d4d; --u-tabbar: #191919; --u-tab: #3c3c3c;
+  --u-btn: #585858; --u-btn-b: #303030; --u-btn-hover: #676767; --u-btn-on: #46607c;
+  --u-help: #2f2f2f; --u-prefab: #7cb3ff; --u-arrow: #a0a0a0;
+  min-height: 100%;
+  background: var(--u-bg);
+  color: var(--u-text);
+  font: 12px/1.35 Inter, "Segoe UI", system-ui, -apple-system, sans-serif;
+  cursor: default;
+}
+html.theme-light .uinsp {
+  --u-bg: #c8c8c8; --u-head: #cbcbcb; --u-hover: #b9b9b9; --u-line: #999; --u-line2: #b4b4b4;
+  --u-text: #090909; --u-hi: #000; --u-dim: #555;
+  --u-field: #f0f0f0; --u-field-b: #a5a5a5; --u-field-hover: #6e6e6e; --u-focus: #3a72b0;
+  --u-sel: #3a72b0; --u-sel-idle: #aeaeae; --u-tabbar: #a5a5a5; --u-tab: #cbcbcb;
+  --u-btn: #e4e4e4; --u-btn-b: #999; --u-btn-hover: #ececec; --u-btn-on: #9ab8de;
+  --u-help: #d7d7d7; --u-prefab: #1a5cb8; --u-arrow: #555;
+}
+.uinsp *, .uinsp *::before, .uinsp *::after { box-sizing: border-box; }
+.uinsp code { font-family: var(--font-mono); font-size: 11px; }
+body.uinsp-scrubbing, body.uinsp-scrubbing * { cursor: ew-resize !important; user-select: none; }
+
+/* Window chrome: a tab bar like an editor window's, mini buttons on the right. */
+.uinsp-toolbar, .uinsp-wintab {
+  display: flex; align-items: flex-end; gap: 6px; height: 24px; padding: 0 6px;
+  background: var(--u-tabbar); border-bottom: 1px solid var(--u-line);
+}
+.uinsp-toolbar { position: sticky; top: 0; z-index: 4; }
+.uinsp-tab {
+  display: inline-flex; align-items: center; gap: 5px; height: 21px; padding: 0 12px;
+  background: var(--u-bg); color: var(--u-hi); border-radius: 3px 3px 0 0;
+  border: 1px solid var(--u-line); border-bottom: none; margin-bottom: -1px; font-size: 12px;
+}
+.uinsp-tab-ico { color: var(--u-dim); font-size: 11px; }
+.uinsp-hint { align-self: center; font-size: 11px; color: var(--u-dim); cursor: help; }
+.uinsp-tools { margin-left: auto; align-self: center; display: inline-flex; gap: 4px; }
+.uinsp-btn {
+  height: 19px; padding: 0 8px; font: inherit; font-size: 11px; color: var(--u-hi);
+  background: var(--u-btn); border: 1px solid var(--u-btn-b); border-radius: 3px; cursor: pointer;
+}
+.uinsp-btn:hover { background: var(--u-btn-hover); }
+.uinsp-btn.on { background: var(--u-btn-on); }
+.uinsp-btn:disabled { opacity: .5; cursor: default; }
+.uinsp-btnrow { display: flex; align-items: center; gap: 8px; padding: 4px 8px 2px 18px; color: var(--u-dim); font-size: 11px; }
+.uinsp-loading { padding: 12px; color: var(--u-dim); }
+.uinsp-empty { padding: 4px 18px; color: var(--u-dim); font-style: italic; }
+
+/* Hierarchy | Inspector, each scrolling on its own like two docked windows. */
+.uinsp-split { display: grid; grid-template-columns: minmax(180px, 32%) 1fr; height: min(70vh, 680px); border-bottom: 1px solid var(--u-line); }
+.uinsp-split.single { grid-template-columns: 1fr; height: auto; }
+.uinsp-win { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--u-bg); }
+.uinsp-hierwin { border-right: 1px solid var(--u-line); }
+.uinsp-insp { flex: 1; min-height: 0; overflow: auto; }
+.uinsp-split.single .uinsp-insp { overflow: visible; }
+.uinsp-hbar { display: flex; align-items: center; gap: 6px; padding: 3px 5px; border-bottom: 1px solid var(--u-line2); }
+.uinsp-search {
+  flex: 1; width: 100%; height: 19px; padding: 0 8px; font: inherit; font-size: 12px; color: var(--u-hi);
+  background: var(--u-field); border: 1px solid var(--u-field-b); border-radius: 10px; outline: none;
+}
+.uinsp-search:focus { border-color: var(--u-focus); }
+.fp-objs-count { font-size: 11px; color: var(--u-dim); white-space: nowrap; }
+.uinsp-hrows { flex: 1; min-height: 0; overflow: auto; outline: none; padding: 2px 0 8px; }
+.uinsp-hrow {
+  display: flex; align-items: center; gap: 3px; height: 18px; white-space: nowrap;
+  padding-left: calc(2px + var(--d, 0) * 14px); padding-right: 6px; color: var(--u-text);
+}
+.uinsp-hrow:hover { background: var(--u-hover); }
+.uinsp-hrow.sel { background: var(--u-sel-idle); }
+.uinsp-hrows:focus .uinsp-hrow.sel { background: var(--u-sel); color: #fff; }
+.uinsp-hrow.prefab .uinsp-hname, .uinsp-hico.prefab { color: var(--u-prefab); }
+.uinsp-hrows:focus .uinsp-hrow.sel.prefab .uinsp-hname { color: #fff; }
+.uinsp-hrow .sdu-ico { width: 14px; height: 14px; flex: 0 0 14px; }
+.uinsp .sdu-ico { color: var(--u-text); }
+.uinsp-hrows:focus .uinsp-hrow.sel .sdu-ico { color: #fff; }
+.uinsp-hico { width: 14px; flex: 0 0 14px; text-align: center; color: var(--u-dim); font-size: 11px; }
+.uinsp-hname { overflow: hidden; text-overflow: ellipsis; }
+.uinsp-hpath { color: var(--u-dim); overflow: hidden; text-overflow: ellipsis; max-width: 45%; }
+.uinsp-harrow { width: 12px; flex: 0 0 12px; height: 18px; display: inline-grid; place-items: center; }
+.uinsp-harrow.open::before, .uinsp-harrow.closed::before, .uinsp-farrow::before {
+  content: ''; border-left: 5px solid var(--u-arrow); border-top: 4px solid transparent; border-bottom: 4px solid transparent;
+  transition: transform .08s;
+}
+.uinsp-harrow.open::before { transform: rotate(90deg); }
+.uinsp-hsep { padding: 8px 8px 2px; font-size: 11px; color: var(--u-dim); }
+.uinsp-hmore { display: flex; align-items: center; gap: 6px; padding: 6px 8px; font-size: 11px; color: var(--u-dim); }
+
+/* The selected asset's header, as Unity draws it above an asset's inspector. */
+.uinsp-assethead { display: flex; align-items: center; gap: 10px; padding: 8px 10px; background: var(--u-head); border-bottom: 1px solid var(--u-line); }
+.uinsp-bigico {
+  width: 34px; height: 34px; flex: 0 0 34px; display: grid; place-items: center; font-size: 19px; color: var(--u-hi);
+  background: var(--u-field); border: 1px solid var(--u-field-b); border-radius: 4px;
+}
+.uinsp-atext { display: flex; flex-direction: column; min-width: 0; }
+.uinsp-aname { font-weight: 600; font-size: 13px; color: var(--u-hi); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.uinsp-asub { font-size: 11px; color: var(--u-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.uinsp-apath { font-family: var(--font-mono); font-size: 10px; }
+
+/* A GameObject's header. */
+.uinsp-gohead { padding: 6px 8px 7px 6px; background: var(--u-head); border-bottom: 1px solid var(--u-line); }
+.uinsp-gorow { display: flex; align-items: center; gap: 6px; }
+.uinsp-goico { width: 30px; flex: 0 0 30px; display: grid; place-items: center; }
+.uinsp-goico .sdu-ico { width: 26px; height: 26px; }
+.uinsp-in.uinsp-goname { flex: 1; font-weight: 600; }
+.uinsp-static-tick { display: inline-flex; align-items: center; gap: 5px; color: var(--u-text); white-space: nowrap; }
+.uinsp-gorow2 { display: grid; grid-template-columns: auto 1fr auto 1fr; align-items: center; gap: 6px; margin-top: 5px; padding-left: 36px; }
+.uinsp-golab { color: var(--u-text); }
+
+/* Components: a header bar with a fold arrow, icon, enabled tick and name. */
+.uinsp-comp { border-bottom: 1px solid var(--u-line); }
+.uinsp-chead {
+  display: flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px 0 4px; list-style: none;
+  background: var(--u-head); color: var(--u-hi); font-weight: 600; user-select: none; cursor: default;
+  border-top: 1px solid var(--u-line2);
+}
+.uinsp-chead::-webkit-details-marker { display: none; }
+.uinsp-chead:hover { background: var(--u-hover); }
+.uinsp-farrow { width: 12px; flex: 0 0 12px; display: inline-grid; place-items: center; }
+details[open] > summary > .uinsp-farrow::before { transform: rotate(90deg); }
+.uinsp-cico { width: 16px; flex: 0 0 16px; text-align: center; font-weight: 700; color: var(--u-dim); }
+.uinsp-cname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.uinsp-cdim { color: var(--u-dim); font-weight: 400; }
+.uinsp-body { padding: 3px 0 7px; }
+
+/* A property: label left (Unity's ~40%), field right. --d is the foldout depth. */
+.uinsp-row { display: grid; grid-template-columns: minmax(110px, 40%) minmax(0, 1fr); align-items: center; gap: 4px; min-height: 20px; padding: 1px 8px 1px 0; }
+.uinsp-label {
+  padding-left: calc(18px + var(--d, 0) * 15px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--u-text);
+}
+.uinsp-label.scrub, .uinsp-vl[data-scrub] { cursor: ew-resize; }
+.uinsp-val { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.uinsp-static { color: var(--u-hi); overflow-wrap: anywhere; }
+.uinsp-script .uinsp-objf { opacity: .65; }
+.uinsp-fold > summary { list-style: none; cursor: default; }
+.uinsp-fold > summary::-webkit-details-marker { display: none; }
+.uinsp-foldrow .uinsp-label { position: relative; }
+.uinsp-foldrow .uinsp-label::before {
+  content: ''; position: absolute; left: calc(5px + var(--d, 0) * 15px); top: 50%; margin-top: -4px;
+  border-left: 5px solid var(--u-arrow); border-top: 4px solid transparent; border-bottom: 4px solid transparent; transition: transform .08s;
+}
+.uinsp-fold[open] > .uinsp-foldrow .uinsp-label::before { transform: rotate(90deg); }
+.uinsp-foldrow:hover .uinsp-label { color: var(--u-hi); }
+.uinsp-row.uedit-saved { animation: uinsp-saved 1.2s ease-out; }
+@keyframes uinsp-saved { from { background: color-mix(in srgb, #4aa84a 30%, transparent); } to { background: transparent; } }
+
+/* Fields. */
+.uinsp-in, .uinsp-pop, .uinsp .utex-in {
+  height: 18px; min-width: 0; padding: 0 4px; font: inherit; font-size: 12px; color: var(--u-hi);
+  background: var(--u-field); border: 1px solid var(--u-field-b); border-radius: 3px; outline: none;
+}
+.uinsp-in:not(.uinsp-check):not(.uinsp-swatch) { flex: 1; width: 100%; }
+.uinsp-in:hover:not(:disabled), .uinsp .utex-in:hover:not(:disabled) { border-color: var(--u-field-hover); }
+.uinsp-in:focus, .uinsp .utex-in:focus { border-color: var(--u-focus); }
+.uinsp-in:disabled, .uinsp-pop:disabled, .uinsp .utex-in:disabled { opacity: .5; }
+.uinsp-in.bad { border-color: #d24a4a; }
+.uinsp-in.uedit-saving { opacity: .6; }
+.uinsp-area { height: auto; min-height: 40px; padding: 2px 4px; resize: vertical; }
+.uinsp-pop, .uinsp select.utex-in {
+  flex: 1; padding: 0 18px 0 6px; background: var(--u-btn) linear-gradient(transparent, transparent); border-color: var(--u-btn-b);
+  appearance: none; -webkit-appearance: none; cursor: pointer;
+  background-image: linear-gradient(45deg, transparent 50%, var(--u-arrow) 50%), linear-gradient(135deg, var(--u-arrow) 50%, transparent 50%);
+  background-position: calc(100% - 10px) 7px, calc(100% - 6px) 7px; background-size: 4px 4px; background-repeat: no-repeat;
+}
+.uinsp-pop:hover, .uinsp select.utex-in:hover { background-color: var(--u-btn-hover); }
+.uinsp-pop option, .uinsp select.utex-in option { background: var(--u-field); color: var(--u-hi); }
+.uinsp-check, .uinsp .utex-in[type=checkbox] {
+  appearance: none; -webkit-appearance: none; width: 14px; height: 14px; flex: 0 0 14px; margin: 0; padding: 0;
+  display: inline-grid; place-items: center; background: var(--u-field); border: 1px solid var(--u-field-b); border-radius: 3px; cursor: pointer;
+}
+.uinsp-check:hover:not(:disabled), .uinsp .utex-in[type=checkbox]:hover:not(:disabled) { border-color: var(--u-field-hover); }
+.uinsp-check:checked::after, .uinsp .utex-in[type=checkbox]:checked::after {
+  content: ''; width: 7px; height: 4px; margin-top: -2px;
+  border-left: 2px solid var(--u-hi); border-bottom: 2px solid var(--u-hi); transform: rotate(-45deg);
+}
+.uinsp .utex-in[type=checkbox]:indeterminate::after { content: ''; width: 8px; height: 2px; background: var(--u-hi); }
+.uinsp-check:disabled { cursor: help; }
+.uinsp-vec, .uinsp-color { display: flex; align-items: center; gap: 4px; flex: 1; min-width: 0; }
+.uinsp-vpart { display: flex; align-items: center; flex: 1; min-width: 0; }
+.uinsp-vl { padding: 0 3px 0 1px; color: var(--u-text); user-select: none; }
+.uinsp-swatchbox { position: relative; flex: 1; min-width: 40px; height: 18px; }
+.uinsp-swatch { width: 100%; height: 18px; padding: 0; border: 1px solid var(--u-field-b); border-radius: 3px; background: var(--u-field); cursor: pointer; }
+.uinsp-swatch::-webkit-color-swatch-wrapper { padding: 1px; }
+.uinsp-swatch::-webkit-color-swatch { border: none; border-radius: 2px; }
+.uinsp-abar { position: absolute; left: 2px; right: 2px; bottom: 2px; height: 2px; background: #000; pointer-events: none; }
+.uinsp-abar > span { display: block; height: 100%; background: #fff; }
+.uinsp-in.uinsp-alpha { flex: 0 0 52px; width: 52px; }
+.uinsp-objf {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px; height: 18px; padding: 0 2px 0 4px;
+  background: var(--u-field); border: 1px solid var(--u-field-b); border-radius: 3px; white-space: nowrap; overflow: hidden;
+}
+.uinsp-objico { color: var(--u-dim); font-size: 10px; }
+.uinsp-objname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--u-hi); }
+.uinsp-objname .sdu-ref { color: inherit; border: none; background: none; padding: 0; }
+.uinsp-objname .sdiff-absent { color: var(--u-dim); }
+.uinsp-objdot { color: var(--u-dim); padding: 0 2px; }
+.uinsp-cen { margin-right: 1px; }
+
+/* Help boxes and the file's own sections. */
+.uinsp-help {
+  display: flex; gap: 8px; align-items: flex-start; margin: 4px 8px 2px 18px; padding: 6px 8px;
+  background: var(--u-help); border: 1px solid var(--u-line); border-radius: 3px; font-size: 11px; color: var(--u-text);
+}
+.uinsp-help-ico { color: var(--u-dim); }
+.uinsp-pfilter { padding: 4px 6px; border-bottom: 1px solid var(--u-line2); position: sticky; top: 0; z-index: 2; background: var(--u-bg); }
+.uinsp-filewin { border-top: 1px solid var(--u-line); }
+.fp-path { font-family: var(--font-mono); font-size: 11px; word-break: break-all; color: var(--u-hi); }
 .fp-dim { color: var(--muted-text); font-size: 11px; }
+.uinsp .fp-dim { color: var(--u-dim); }
 .fp-warn { color: var(--crusader-red-bright); }
-.fp-check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
-.fp-check input:disabled + span { opacity: .5; }
-.fp-check:has(input:disabled) { cursor: help; }
-.fp-in { font-family: var(--font-mono); font-size: 11px; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 2px; padding: 1px 4px; }
-.fp-story { font-size: 11px; color: var(--muted-text); padding: 4px 4px 0 174px; }
-.fp-story code, .fp-val code { font-family: var(--font-mono); font-size: 11px; }
-.fp-attr { font-family: var(--font-mono); font-size: 10px; padding: 0 5px; border: 1px solid var(--border); border-radius: 2px; color: var(--text-dim); }
-.fp-meta > summary { cursor: pointer; list-style: revert; }
-.fp-meta > summary:hover { color: var(--gold-accent); }
-.fp-objs-bar { display: flex; align-items: center; gap: 8px; }
-.fp-objs-bar .uall-filter { flex: 1; }
-.fp-obj { margin-left: calc(var(--fp-depth, 0) * 14px); }
-.fp-obj > summary { display: flex; align-items: center; gap: 6px; cursor: pointer; }
-.fp-obj.outside > summary .sdu-name { font-style: italic; }
-.fp-obj-comps { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
-.fp-obj > summary .sdu-count { margin-left: auto; white-space: nowrap; }
-.fp-obj-body { padding: 2px 0 6px 14px; }
+.uinsp .fp-warn { color: #e06c6c; }
+.fp-attrs { display: flex; flex-wrap: wrap; gap: 4px; }
+.fp-attr { font-family: var(--font-mono); font-size: 10px; padding: 0 5px; border: 1px solid var(--u-field-b, var(--border)); border-radius: 3px; background: var(--u-field, transparent); color: var(--u-text, var(--text-dim)); }
+.fp-chip { padding: 0 6px; border-radius: 3px; background: var(--u-btn); border: 1px solid var(--u-btn-b); color: var(--u-hi); font-size: 11px; }
+
+/* Unity's texture import form (26-unity-edit.js), inside the Inspector. */
+.uinsp .utex { border: none; background: none; padding: 2px 0 4px; }
+.uinsp .utex-note { padding: 0 8px 0 18px; color: var(--u-dim); }
+.uinsp .utex-grid { display: block; }
+.uinsp .utex-row { display: grid; grid-template-columns: minmax(110px, 40%) minmax(0, 1fr); gap: 4px; min-height: 20px; font-size: 12px; padding: 1px 8px 1px 0; }
+.uinsp .utex-row > .utex-in[type=checkbox] { justify-self: start; }
+.uinsp .utex-label { padding-left: 18px; color: var(--u-text); flex: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.uinsp .utex-in.utex-num { width: 100%; }
+.uinsp .utex-in.dirty { box-shadow: inset 2px 0 0 #4aa84a; }
+.uinsp .utex-tabs { margin: 8px 8px 4px 18px; gap: 0; border-bottom: 1px solid var(--u-line); }
+.uinsp .utex-tab { color: var(--u-text); background: var(--u-btn); border: 1px solid var(--u-btn-b); border-radius: 0; padding: 1px 10px; margin: 0 -1px 0 0; font-size: 11px; }
+.uinsp .utex-tab:first-child { border-radius: 3px 0 0 0; }
+.uinsp .utex-tab:last-child { border-radius: 0 3px 0 0; }
+.uinsp .utex-tab:hover { background: var(--u-btn-hover); }
+.uinsp .utex-tab.active { background: var(--u-btn-on); color: var(--u-hi); margin-bottom: 0; }
+.uinsp .utex-tab.on::after { color: var(--u-hi); }
+.uinsp .utex-foot { margin: 8px 8px 0; padding-top: 6px; border-top: 1px solid var(--u-line2); justify-content: flex-end; }
+.uinsp .utex-pending { color: var(--u-dim); }
+.uinsp .utex-foot .mini-btn, .uinsp .utex-apply {
+  height: 20px; padding: 0 12px; font: inherit; font-size: 12px; color: var(--u-hi); background: var(--u-btn);
+  border: 1px solid var(--u-btn-b); border-radius: 3px; text-transform: none; letter-spacing: 0; box-shadow: none;
+}
+.uinsp .utex-foot .mini-btn:hover:not(:disabled), .uinsp .utex-apply:hover:not(:disabled) { background: var(--u-btn-hover); }
+.uinsp .utex-errors { padding: 0 8px 0 18px; }
 .uall-empty { color: var(--muted-text); font-style: italic; }
 .fp-hidden-list { max-height: 50vh; overflow: auto; margin-top: 6px; border: 1px solid var(--border); }
 .fp-hidden-row { display: flex; align-items: center; gap: 8px; padding: 3px 8px; font-size: 12px; cursor: pointer; }

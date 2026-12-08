@@ -327,10 +327,38 @@ function mergeRanges(ranges) {
   return out;
 }
 
+// A carriage return (the CR of a CRLF line, which git leaves on the line's text) and a
+// byte-order mark are both zero-width in the diff, so a change made of nothing else looks
+// like no change at all. Where the word diff marks one, it is drawn as a named chip instead
+// (CSS ::before, so copying the line does not copy the label).
+const INVISIBLE_RE = /[\r﻿]/g;
+const INVISIBLE_MARK = {
+  '\r': '<span class="ws-mark" data-mark="CR" title="Carriage return: this line ends in CRLF (Windows) on this side, LF on the other"></span>',
+  '﻿': '<span class="ws-mark" data-mark="BOM" title="Byte-order mark: the invisible bytes EF BB BF that Visual Studio writes at the start of a file"></span>',
+};
+function invisibleRanges(text) {
+  const out = [];
+  for (let i = 0; i < text.length; i++) if (text[i] === '\r' || text[i] === '﻿') out.push([i, i + 1]);
+  return out;
+}
+// git's "\ No newline at end of file", on the changed line it belongs to: otherwise adding a
+// final newline shows a line removed and the very same line added.
+function noNewlineMark(line) {
+  return line && line.noNewline
+    ? '<span class="ws-mark eof" data-mark="no newline at end of file" title="This side of the file ends without a final newline"></span>' : '';
+}
+
 // Compare two lines and return { oldRanges, newRanges } of changed character spans, or
 // null when intra-line highlighting shouldn't apply at all.
 function wordDiffRanges(oldText, newText) {
   if (oldText === newText) return null;
+  // Lines that differ only in bytes nobody can see — a byte-order mark gained or lost, a
+  // CRLF/LF change — would otherwise read as two identical lines (an empty line gaining a CR
+  // even skips the token diff below). Marking exactly those characters lets renderCodeLine
+  // name them.
+  if (oldText.replace(INVISIBLE_RE, '') === newText.replace(INVISIBLE_RE, '')) {
+    return { oldRanges: invisibleRanges(oldText), newRanges: invisibleRanges(newText) };
+  }
   const a = tokenizeForWordDiff(oldText);
   const b = tokenizeForWordDiff(newText);
   if (!a.length || !b.length) return null;
@@ -607,7 +635,8 @@ function renderCodeLine(text, changedRanges, lang) {
     const c = cls[i], k = chg[i];
     let j = i + 1;
     while (j < n && cls[j] === c && chg[j] === k) j++;
-    const seg = escapeHtml(text.slice(i, j));
+    let seg = escapeHtml(text.slice(i, j));
+    if (k && /[\r﻿]/.test(seg)) seg = seg.replace(INVISIBLE_RE, (ch) => INVISIBLE_MARK[ch]);
     if (c && k) out += `<span class="${c} wd">${seg}</span>`;
     else if (c) out += `<span class="${c}">${seg}</span>`;
     else if (k) out += `<span class="wd">${seg}</span>`;
@@ -931,7 +960,7 @@ function renderDiffUnified(diffText, opts) {
           const d = delRun[k];
           const key = hi + ':' + d.idx;
           const sel = stageable && partialStaging.selected.has(key);
-          const html = renderCodeLine(d.line.text, pairs[k] ? pairs[k].oldRanges : null, lang);
+          const html = renderCodeLine(d.line.text, pairs[k] ? pairs[k].oldRanges : null, lang) + noNewlineMark(d.line);
           out.push(
             `<div class="diff-line del${stageable ? ' dsel' : ''}${sel ? ' selected' : ''}"` +
               (stageable ? ` data-dkey="${key}"` : '') + `>` +
@@ -947,7 +976,7 @@ function renderDiffUnified(diffText, opts) {
           const a = addRun[k];
           const key = hi + ':' + a.idx;
           const sel = stageable && partialStaging.selected.has(key);
-          const html = renderCodeLine(a.line.text, pairs[k] ? pairs[k].newRanges : null, lang);
+          const html = renderCodeLine(a.line.text, pairs[k] ? pairs[k].newRanges : null, lang) + noNewlineMark(a.line);
           out.push(
             `<div class="diff-line add${stageable ? ' dsel' : ''}${sel ? ' selected' : ''}"` +
               (stageable ? ` data-dkey="${key}"` : '') + `>` +
@@ -1098,7 +1127,7 @@ function renderDiffSplit(diffText, opts) {
           if (d) {
             const key = hi + ':' + d.idx;
             const sel = stageable && partialStaging.selected.has(key);
-            const html = renderCodeLine(d.line.text, pairs[k] ? pairs[k].oldRanges : null, lang);
+            const html = renderCodeLine(d.line.text, pairs[k] ? pairs[k].oldRanges : null, lang) + noNewlineMark(d.line);
             left = `<div class="dsplit-side del${stageable ? ' dsel' : ''}${sel ? ' selected' : ''}"` +
               (stageable ? ` data-dkey="${key}"` : '') + `>` +
               `<span class="dsplit-num">${oldLine + k}</span><span class="dsplit-text">${html}</span></div>`;
@@ -1110,7 +1139,7 @@ function renderDiffSplit(diffText, opts) {
           if (a) {
             const key = hi + ':' + a.idx;
             const sel = stageable && partialStaging.selected.has(key);
-            const html = renderCodeLine(a.line.text, pairs[k] ? pairs[k].newRanges : null, lang);
+            const html = renderCodeLine(a.line.text, pairs[k] ? pairs[k].newRanges : null, lang) + noNewlineMark(a.line);
             right = `<div class="dsplit-side add${stageable ? ' dsel' : ''}${sel ? ' selected' : ''}"` +
               (stageable ? ` data-dkey="${key}"` : '') + `>` +
               `<span class="dsplit-num">${newLine + k}</span><span class="dsplit-text">${html}</span></div>`;

@@ -187,7 +187,19 @@ function objectDocs(docs, node, guidPaths = {}, maxProps = 600) {
     const props = [...d.props].filter(([k]) => !/^(m_Component|m_Children)(\[|\.|$)|^serializedVersion$/.test(k));
     out.push({ id: d.id, type: docLabel(d, guidPaths), self: d.id === String(node), total: props.length, props: props.slice(0, maxProps) });
   }
-  out.sort((a, b) => (b.self - a.self) || a.type.localeCompare(b.type));
+  // Components in the order Unity's inspector lists them: the GameObject's own m_Component
+  // list (Transform first, as Unity keeps it); anything it does not name after, by type.
+  const self = docs.get(String(node));
+  const order = new Map();
+  if (self && self.props) {
+    for (const [k, v] of self.props) {
+      const m = /^m_Component\[(\d+)\]/.exec(k);
+      const id = m && /\{fileID: (-?\d+)/.exec(v);
+      if (id && !order.has(id[1])) order.set(id[1], Number(m[1]));
+    }
+  }
+  const rank = (c) => (order.has(c.id) ? order.get(c.id) : Infinity);
+  out.sort((a, b) => (b.self - a.self) || (rank(a) - rank(b)) || a.type.localeCompare(b.type));
   return out;
 }
 

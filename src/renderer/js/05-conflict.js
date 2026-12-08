@@ -1377,6 +1377,9 @@ async function selectFile(path, staged) {
     if (typeof scheduleWatchRefresh === 'function') scheduleWatchRefresh({ worktree: true });
     return;
   }
+  // Another file (or the other side of this one, or the Properties view) was picked while git
+  // ran; that call draws. Without this a slow diff landed under the next file's name.
+  if (state.diffRenderedKey !== renderKey) return;
   if (!result.ok) {
     $('#diff-content').innerHTML = `<div class="empty-state"><p class="text-red">${escapeHtml(result.error)}</p></div>`;
     return;
