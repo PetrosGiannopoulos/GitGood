@@ -271,8 +271,11 @@ function fpAssetHeadHtml(p, staged) {
 // already drawn (the watcher, after an edit) — update it without collapsing anything.
 async function renderFileProps(path, staged, inPlace) {
   const box = document.getElementById('diff-content');
+  // selectFile set the render key (repo + side + path) just before calling: if it moved while
+  // git ran, another file — or another repository with the same path — is on screen now.
+  const myKey = state.diffRenderedKey;
   const r = await gs.fileProperties(path);
-  if (state.selectedFile !== path || !fileProps.on) return;
+  if (state.diffRenderedKey !== myKey || state.selectedFile !== path || !fileProps.on) return;
   if (inPlace && typeof unityEditBusy === 'function' && unityEditBusy()) {
     if (typeof scheduleWatchRefresh === 'function') scheduleWatchRefresh({ worktree: true });
     return;

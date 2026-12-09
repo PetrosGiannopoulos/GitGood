@@ -1320,6 +1320,28 @@ function rangeKeys(fromKey, toKey) {
   return orderedKeys.slice(lo, hi + 1);
 }
 
+// The repository changed (a tab switch, an open, a close): nothing on the Changes pane is
+// its. Repos opened side by side share paths (two Unity projects both have Assets/…), so a
+// selection or a drawn diff left over from the last one stayed valid-looking and was shown
+// under the new tab — and a request still running for it was accepted as current. Every
+// pending draw is invalidated here (render key, multi-view sequences); restoreTabUi then
+// re-selects what this tab was showing.
+function resetChangesPane() {
+  state.selectedFile = null;
+  state.selectedFileStaged = false;
+  state.diffRenderedKey = null;
+  state.multiSelected.clear();
+  state.lastClickedKey = null;
+  if (typeof multiInspectorLeave === 'function') multiInspectorLeave();
+  if (typeof _multi !== 'undefined') _multi.seq++;
+  if (typeof _fpMulti !== 'undefined') _fpMulti.seq++;
+  if (typeof partialStagingReset === 'function') partialStagingReset();
+  const box = document.getElementById('diff-content');
+  if (box) box.innerHTML = `<div class="empty-state"><div class="empty-icon">⚔</div><p>Select a file to behold its changes.</p></div>`;
+  const label = document.getElementById('diff-header-label');
+  if (label) label.textContent = 'No file selected';
+}
+
 async function selectFile(path, staged) {
   state.selectedFile = path;
   state.selectedFileStaged = staged;
@@ -1352,7 +1374,9 @@ async function selectFile(path, staged) {
   // The ⚙ Properties view (27-file-props.js) is a second drawing of the same file, keyed
   // apart so switching between the two always redraws.
   const propsView = typeof filePropsWanted === 'function' && filePropsWanted();
-  const renderKey = `${propsView ? 'props:' : ''}${staged ? 'staged' : 'unstaged'}:${path}`;
+  // The repository is part of the key: an answer for the same path in the repo just left
+  // must never pass for this one's (see resetChangesPane).
+  const renderKey = `${(state.repo && state.repo.path) || ''}|${propsView ? 'props:' : ''}${staged ? 'staged' : 'unstaged'}:${path}`;
   const sameView = state.diffRenderedKey === renderKey;
   if (!sameView) {
     $('#diff-content').innerHTML = '<div class="empty-state"><span class="loading"></span></div>';
@@ -1404,7 +1428,7 @@ async function selectFile(path, staged) {
       // Drawn as an all-added diff, capped, with Load more past the cap (04-diff.js).
       const html = await untrackedFileHtml(path);
       if (html !== null) {
-        if (state.selectedFile !== path) return;   // another file was picked while reading
+        if (state.diffRenderedKey !== renderKey) return;   // another file (or repo) was picked while reading
         const isText = html.includes('diff-line') || html.includes('dsplit');
         $('#diff-content').innerHTML = (isText ? untrackedHintHtml(path) : '') + html;
         return;

@@ -183,8 +183,7 @@ async function closeCurrentRepo() {
   state.repo = null;
   state.status = null;
   state.selectedCommit = null;
-  state.selectedFile = null;
-  state.diffRenderedKey = null;
+  if (typeof resetChangesPane === 'function') resetChangesPane();
   state.remoteTags = null;
   state.remoteTagsRemote = null;
   clearCommitCache();

@@ -3361,7 +3361,8 @@ function sduThumb(img) {
 }
 
 function sduLoadImage(rev, filePath) {
-  const key = rev + '\0' + filePath;
+  // The repository is part of the key: two open Unity projects share texture paths.
+  const key = ((state.repo && state.repo.path) || '') + '\0' + rev + '\0' + filePath;
   if (!_sduImgCache.has(key)) {
     if (_sduImgCache.size >= 60) _sduImgCache.delete(_sduImgCache.keys().next().value);
     _sduImgCache.set(key, (async () => {

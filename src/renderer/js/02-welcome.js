@@ -102,6 +102,9 @@ async function openRepoByPath(p) {
     return;
   }
   state.repo = result.data;
+  // The last repo's selection, drawn diff and pending draws (restoreTabUi re-selects this
+  // tab's file after the load).
+  if (typeof resetChangesPane === 'function') resetChangesPane();
   if (typeof noteRepoOpened === 'function') noteRepoOpened(result.data);
   clearCommitCache();
   state.collapsedCommits = null;
